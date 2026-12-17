@@ -1,5 +1,7 @@
 #include <catch2/catch_all.hpp>
 
+#include <unistd.h>
+
 #include <filesystem>
 #include <fstream>
 
