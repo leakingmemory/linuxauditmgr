@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -336,16 +337,31 @@ std::optional<std::string> dropPrivileges(uid_t uid, gid_t gid, const char* empt
     // worker never outlives the privileged process.
     if (::prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0)
         return errnoText("parent-death signal");
+    // The uid change clears the effective and permitted sets but leaves the
+    // inheritable set as it was (sudo, for one, starts us with some bits in
+    // it). Clear all three explicitly; lowering needs no privilege.
+    __user_cap_header_struct hdr{_LINUX_CAPABILITY_VERSION_3, 0};
+    __user_cap_data_struct cleared[2] = {};
+    if (::syscall(SYS_capset, &hdr, cleared) != 0)
+        return errnoText("clearing the capability sets");
     // Verify: no way back to root, and no capabilities left.
     if (::setuid(0) == 0 || ::geteuid() == 0 || ::getegid() == 0)
         return std::string("still able to become root");
-    __user_cap_header_struct hdr{_LINUX_CAPABILITY_VERSION_3, 0};
+    hdr = {_LINUX_CAPABILITY_VERSION_3, 0};
     __user_cap_data_struct data[2] = {};
     if (::syscall(SYS_capget, &hdr, data) != 0)
         return errnoText("capget");
+    const auto bits = [&](__u32 __user_cap_data_struct::*field) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%08x%08x", data[1].*field, data[0].*field);
+        return std::string(buf);
+    };
     for (auto& d : data)
         if (d.effective || d.permitted || d.inheritable)
-            return std::string("capabilities left after dropping privileges");
+            return "capabilities left after dropping privileges (effective " +
+                   bits(&__user_cap_data_struct::effective) + ", permitted " +
+                   bits(&__user_cap_data_struct::permitted) + ", inheritable " +
+                   bits(&__user_cap_data_struct::inheritable) + ")";
     if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         return errnoText("no_new_privs");
     if (::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
