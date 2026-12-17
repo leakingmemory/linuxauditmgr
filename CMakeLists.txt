@@ -36,8 +36,13 @@ add_library(auditcore STATIC
     src/AppArmorEditor.cpp
     src/AppArmorValidator.cpp
     src/AppArmorNormalizer.cpp
+    src/ControlProtocol.cpp
+    src/ControlWorker.cpp
+    src/ControlServer.cpp
 )
 target_include_directories(auditcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(auditcore PRIVATE
+    LINUXAUDITMGR_VERSION="${PROJECT_VERSION}")
 target_compile_options(auditcore PRIVATE ${warning_flags})
 find_package(Threads REQUIRED)
 target_link_libraries(auditcore PUBLIC Threads::Threads)
@@ -121,6 +126,7 @@ if(BUILD_TESTING)
         tests/test_apparmor_editor.cpp
         tests/test_apparmor_validator.cpp
         tests/test_apparmor_normalizer.cpp
+        tests/test_control.cpp
     )
     target_link_libraries(auditmgr_tests PRIVATE auditcore Catch2::Catch2WithMain)
     target_compile_options(auditmgr_tests PRIVATE ${warning_flags})

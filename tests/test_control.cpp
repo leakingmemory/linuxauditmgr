@@ -1,0 +1,196 @@
+#include <catch2/catch_all.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <cstring>
+#include <string>
+#include <thread>
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "ControlProtocol.h"
+#include "ControlServer.h"
+#include "ControlWorker.h"
+
+using namespace control;
+using namespace std::chrono_literals;
+
+TEST_CASE("control: request lines are parsed strictly", "[control]") {
+    CHECK(parseLine("PING").command == Command::Ping);
+    CHECK(parseLine("ping").command == Command::Ping);
+    CHECK(parseLine("  WHOAMI  \r").command == Command::Whoami);
+    CHECK(parseLine("PING now").error == "unexpected arguments");
+    CHECK(parseLine("PING;rm").error == "invalid characters");
+    CHECK(parseLine("P\x01NG").error == "invalid characters");
+    CHECK(parseLine(std::string("PI\0NG", 5)).error == "invalid characters");
+    CHECK(parseLine("").error == "empty request");
+    CHECK(parseLine("   ").error == "empty request");
+    CHECK(parseLine("DELETE").error == "unknown command");
+    CHECK(parseLine(std::string(kMaxLine + 1, 'A')).error == "line too long");
+}
+
+TEST_CASE("control: sanitize keeps printable ASCII only", "[control]") {
+    CHECK(sanitize("ok\x01\xff\n", 100) == "ok???");
+    CHECK(sanitize("abcdef", 3) == "abc");
+}
+
+TEST_CASE("control: internal records round-trip and reject tampering", "[control]") {
+    Request r{7, Command::Ping, Peer{1000, 1001, 42, "/usr/bin/foo (enforce)"}};
+    RequestRecord rec = encodeRequest(r);
+    auto back = decodeRequest(&rec, sizeof rec);
+    REQUIRE(back);
+    CHECK(back->clientId == 7);
+    CHECK(back->command == Command::Ping);
+    CHECK(back->peer.uid == 1000);
+    CHECK(back->peer.pid == 42);
+    CHECK(back->peer.label == "/usr/bin/foo (enforce)");
+
+    CHECK_FALSE(decodeRequest(&rec, sizeof rec - 1));       // wrong size
+    RequestRecord bad = rec;
+    bad.magic ^= 1;
+    CHECK_FALSE(decodeRequest(&bad, sizeof bad));           // wrong magic
+    bad = rec;
+    bad.command = 99;
+    CHECK_FALSE(decodeRequest(&bad, sizeof bad));           // unknown command
+    bad = rec;
+    std::memset(bad.label, 'x', sizeof bad.label);
+    CHECK_FALSE(decodeRequest(&bad, sizeof bad));           // no terminating NUL
+    bad = rec;
+    bad.label[0] = '\x07';
+    CHECK_FALSE(decodeRequest(&bad, sizeof bad));           // control character
+
+    // A label with odd bytes is sanitized on the way in.
+    Request odd{1, Command::Ping, Peer{0, 0, 0, "a\nb"}};
+    RequestRecord oddRec = encodeRequest(odd);
+    CHECK(decodeRequest(&oddRec, sizeof oddRec)->peer.label == "a?b");
+
+    ResponseRecord resp = encodeResponse(Response{7, true, "pong"});
+    auto rb = decodeResponse(&resp, sizeof resp);
+    REQUIRE(rb);
+    CHECK(rb->ok);
+    CHECK(rb->text == "pong");
+    resp.ok = 2;
+    CHECK_FALSE(decodeResponse(&resp, sizeof resp));
+}
+
+namespace {
+
+// The listening socket in the abstract namespace: a real UNIX stream socket
+// (accept, SO_PEERCRED and SO_PEERSEC work as for the installed one) without a
+// file, so the temporary directory's path length does not matter.
+sockaddr_un testAddress(socklen_t& len) {
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    const std::string name = "linuxauditmgr-test-" + std::to_string(::getpid());
+    std::memcpy(addr.sun_path + 1, name.data(), name.size());
+    len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+    return addr;
+}
+
+// A worker serving a socket, unprivileged, with a ControlServer answering for
+// the privileged side.
+struct Harness {
+    int listenFd = -1;
+    int pair[2] = {-1, -1};
+    std::thread worker;
+    ControlServer server;
+
+    Harness() {
+        listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        socklen_t len;
+        sockaddr_un addr = testAddress(len);
+        REQUIRE(::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+        REQUIRE(::listen(listenFd, 4) == 0);
+        REQUIRE(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
+        WorkerOptions opt;
+        opt.idleTimeout = 2s;
+        worker = std::thread([this, opt] { runWorker(listenFd, pair[1], opt); });
+        // pid -1: no worker process to wait for; no socket file to remove.
+        server.start(ControlHandle{pair[0], -1, {}}, defaultHandler);
+    }
+
+    ~Harness() {
+        server.stop(); // closes the channel: the worker returns
+        worker.join();
+        ::close(pair[1]);
+        ::close(listenFd);
+    }
+
+    int connect() const {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        socklen_t len;
+        sockaddr_un addr = testAddress(len);
+        REQUIRE(::connect(fd, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+        return fd;
+    }
+};
+
+// Send `data`, then read until a newline (or the connection closes).
+std::string ask(int fd, const std::string& data) {
+    if (!data.empty())
+        REQUIRE(::send(fd, data.data(), data.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(data.size()));
+    std::string got;
+    const auto until = std::chrono::steady_clock::now() + 3s;
+    while (got.find('\n') == std::string::npos && std::chrono::steady_clock::now() < until) {
+        pollfd p{fd, POLLIN, 0};
+        if (::poll(&p, 1, 100) <= 0)
+            continue;
+        char buf[256];
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        got.append(buf, static_cast<std::size_t>(n));
+    }
+    return got;
+}
+
+bool closedByPeer(int fd) {
+    const auto until = std::chrono::steady_clock::now() + 4s;
+    while (std::chrono::steady_clock::now() < until) {
+        pollfd p{fd, POLLIN, 0};
+        if (::poll(&p, 1, 100) > 0) {
+            char c;
+            if (::read(fd, &c, 1) <= 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("control: the worker serves clients end to end", "[control]") {
+    Harness h;
+    const int fd = h.connect();
+
+    // Forwarded to the privileged side and answered there.
+    CHECK(ask(fd, "PING\n").starts_with("OK pong linuxauditmgr "));
+    // Answered by the worker from the kernel's view of the client.
+    const std::string me = ask(fd, "whoami\n");
+    CHECK(me.starts_with("OK uid=" + std::to_string(::getuid()) + " "));
+    CHECK(me.find(" pid=" + std::to_string(::getpid()) + " ") != std::string::npos);
+    CHECK(me.find(" label=") != std::string::npos);
+    // Rejected without reaching the privileged side.
+    CHECK(ask(fd, "PING; reboot\n") == "ERR invalid characters\n");
+    CHECK(ask(fd, "SHUTDOWN\n") == "ERR unknown command\n");
+    // Requests split across writes still work.
+    ::send(fd, "PI", 2, MSG_NOSIGNAL);
+    CHECK(ask(fd, "NG\n").starts_with("OK pong"));
+    ::close(fd);
+}
+
+TEST_CASE("control: oversized and idle clients are disconnected", "[control]") {
+    Harness h;
+    const int big = h.connect();
+    const std::string line(kMaxLine + 100, 'A');
+    CHECK(ask(big, line) == "ERR line too long\n");
+    CHECK(closedByPeer(big));
+    ::close(big);
+
+    const int idle = h.connect();
+    CHECK(closedByPeer(idle)); // idle timeout is 2 s in the harness
+    ::close(idle);
+}
