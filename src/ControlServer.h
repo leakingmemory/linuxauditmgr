@@ -35,6 +35,8 @@ public:
 
 private:
     void serve(std::stop_token st);
+    // Collect the worker if it has exited, and log how it ended.
+    void reapWorker();
 
     ControlHandle m_handle;
     Handler m_handler;

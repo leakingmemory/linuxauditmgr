@@ -52,6 +52,11 @@ struct WorkerOptions {
 // tests can run it unprivileged.
 int runWorker(int listenFd, int channelFd, const WorkerOptions& options = {});
 
+// Install the worker's seccomp allowlist (needs no_new_privs or
+// CAP_SYS_ADMIN). Other system calls kill the process; with `trap`, they
+// raise SIGSYS instead, so tests can report which call was refused.
+std::optional<std::string> installSyscallFilter(bool trap = false);
+
 // Drop to an unprivileged, sandboxed process (see the header comment). Every
 // step must succeed: on failure it returns an error and the caller must exit
 // rather than serve clients with privileges left.

@@ -85,7 +85,9 @@ void closeOtherFds(std::initializer_list<int> keep) {
 #define LAM_AUDIT_ARCH AUDIT_ARCH_AARCH64
 #endif
 
-std::optional<std::string> installSeccomp() {
+} // namespace
+
+std::optional<std::string> installSyscallFilter(bool trap) {
 #ifndef LAM_AUDIT_ARCH
     return std::string("no seccomp filter for this architecture");
 #else
@@ -118,14 +120,17 @@ std::optional<std::string> installSeccomp() {
         f.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<__u32>(nr), 0, 1));
         f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     }
-    // Everything else ends the worker (and shows up in the audit log).
-    f.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+    // Everything else ends the worker (and shows up in the audit log); tests
+    // trap instead, to learn which call it was.
+    f.push_back(BPF_STMT(BPF_RET | BPF_K, trap ? SECCOMP_RET_TRAP : SECCOMP_RET_KILL_PROCESS));
     sock_fprog prog{static_cast<unsigned short>(f.size()), f.data()};
     if (::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0)
         return errnoText("seccomp");
     return std::nullopt;
 #endif
 }
+
+namespace {
 
 // --- Event loop ---------------------------------------------------------------
 
@@ -137,6 +142,19 @@ struct Client {
     std::chrono::steady_clock::time_point active;
     bool closeAfterWrite = false;
 };
+
+// Say why the worker stops (stderr is inherited from linuxauditmgr). Only
+// write(2): it runs under the seccomp filter.
+void logExit(const char* why, int err) {
+    std::string msg = "linuxauditmgr control worker: ";
+    msg += why;
+    if (err != 0) {
+        msg += ": ";
+        msg += std::strerror(err);
+    }
+    msg += "\n";
+    (void)!::write(STDERR_FILENO, msg.data(), msg.size());
+}
 
 Peer peerOf(int fd) {
     Peer p;
@@ -189,8 +207,10 @@ int runWorker(int listenFd, int channelFd, const WorkerOptions& options) {
             ids.push_back(id);
         }
         const int n = ::poll(fds.data(), fds.size(), 1000);
-        if (n < 0 && errno != EINTR)
+        if (n < 0 && errno != EINTR) {
+            logExit("poll failed", errno);
             return 1;
+        }
         const auto now = std::chrono::steady_clock::now();
         std::vector<std::uint32_t> drop;
 
@@ -198,8 +218,14 @@ int runWorker(int listenFd, int channelFd, const WorkerOptions& options) {
         if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
             ResponseRecord rec;
             const ssize_t got = ::recv(channelFd, &rec, sizeof rec, 0);
-            if (got <= 0)
-                return 0; // the privileged process is gone
+            if (got < 0) {
+                logExit("reading the internal channel failed", errno);
+                return 1;
+            }
+            if (got == 0) {
+                logExit("the main process closed the internal channel; stopping", 0);
+                return 0;
+            }
             if (auto r = decodeResponse(&rec, static_cast<std::size_t>(got))) {
                 auto it = clients.find(r->clientId);
                 if (it != clients.end())
@@ -329,7 +355,7 @@ std::optional<std::string> dropPrivileges(uid_t uid, gid_t gid, const char* empt
     if (::setrlimit(RLIMIT_NPROC, &none) != 0 || ::setrlimit(RLIMIT_FSIZE, &none) != 0 ||
         ::setrlimit(RLIMIT_CORE, &none) != 0 || ::setrlimit(RLIMIT_NOFILE, &few) != 0)
         return errnoText("setrlimit");
-    return installSeccomp();
+    return installSyscallFilter(false);
 }
 
 std::optional<ControlHandle> startControl(std::string& note) {
@@ -408,8 +434,10 @@ std::optional<ControlHandle> startControl(std::string& note) {
             ::_exit(1);
         }
         // The parent may have gone before the parent-death signal was set.
-        if (::getppid() != parent)
+        if (::getppid() != parent) {
+            logExit("the main process is gone; stopping", 0);
             ::_exit(0);
+        }
         ::_exit(runWorker(listenFd, pair[1]));
     }
     ::close(listenFd);

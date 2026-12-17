@@ -6,8 +6,12 @@
 #include <string>
 #include <thread>
 
+#include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -193,4 +197,89 @@ TEST_CASE("control: oversized and idle clients are disconnected", "[control]") {
     const int idle = h.connect();
     CHECK(closedByPeer(idle)); // idle timeout is 2 s in the harness
     ::close(idle);
+}
+
+namespace {
+
+int g_sigsysFd = -1;
+
+// Report the refused system call's number on the pipe, then end the child.
+void onSigsys(int, siginfo_t* info, void*) {
+    char buf[32];
+    int n = info->si_syscall;
+    char digits[16];
+    int len = 0;
+    do {
+        digits[len++] = static_cast<char>('0' + n % 10);
+        n /= 10;
+    } while (n > 0);
+    int pos = 0;
+    for (const char* p = "SIGSYS "; *p; ++p)
+        buf[pos++] = *p;
+    while (len > 0)
+        buf[pos++] = digits[--len];
+    buf[pos++] = '\n';
+    (void)!::write(g_sigsysFd, buf, static_cast<std::size_t>(pos));
+    ::_exit(99);
+}
+
+} // namespace
+
+// The worker loop must run under its own seccomp filter: the filter traps
+// instead of killing here, and the test names any system call it refused.
+TEST_CASE("control: the worker loop runs under its syscall filter", "[control]") {
+    socklen_t len;
+    sockaddr_un addr = testAddress(len);
+    const int listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+    REQUIRE(::listen(listenFd, 4) == 0);
+    int pair[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) == 0);
+    int report[2];
+    REQUIRE(::pipe2(report, O_CLOEXEC) == 0);
+
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        ::close(pair[0]);
+        ::close(report[0]);
+        g_sigsysFd = report[1];
+        struct sigaction sa{};
+        sa.sa_sigaction = onSigsys;
+        sa.sa_flags = SA_SIGINFO;
+        ::sigaction(SIGSYS, &sa, nullptr);
+        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || control::installSyscallFilter(true))
+            ::_exit(98);
+        WorkerOptions opt;
+        opt.idleTimeout = 2s;
+        ::_exit(runWorker(listenFd, pair[1], opt));
+    }
+    ::close(pair[1]);
+    ::close(report[1]);
+    ::close(listenFd);
+
+    {
+        // The privileged side, answering over the channel.
+        ControlServer server;
+        server.start(ControlHandle{pair[0], -1, {}}, defaultHandler);
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        REQUIRE(::connect(fd, reinterpret_cast<sockaddr*>(&addr), len) == 0);
+        CHECK(ask(fd, "PING\n").starts_with("OK pong"));
+        CHECK(ask(fd, "WHOAMI\n").starts_with("OK uid="));
+        CHECK(ask(fd, "bad;input\n") == "ERR invalid characters\n");
+        ::close(fd);
+        // Let the worker notice the closed client, then close the channel.
+        std::this_thread::sleep_for(200ms);
+        server.stop();
+    }
+
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    char msg[64] = {};
+    const ssize_t got = ::read(report[0], msg, sizeof msg - 1);
+    ::close(report[0]);
+    INFO("refused by the filter: " << (got > 0 ? std::string(msg, got) : std::string("nothing")));
+    CHECK(got <= 0);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
 }
