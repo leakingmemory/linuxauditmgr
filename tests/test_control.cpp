@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstring>
 #include <string>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -15,10 +17,13 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "AuditParser.h"
 #include "ControlClient.h"
+#include "ControlPermissions.h"
 #include "ControlProtocol.h"
 #include "ControlServer.h"
 #include "ControlWorker.h"
+#include "ProfileIndex.h"
 
 using namespace control;
 using namespace std::chrono_literals;
@@ -34,6 +39,13 @@ TEST_CASE("control: request lines are parsed strictly", "[control]") {
     CHECK(parseLine("").error == "empty request");
     CHECK(parseLine("   ").error == "empty request");
     CHECK(parseLine("DELETE").error == "unknown command");
+    // Fixed phrases: words are upper-cased and spaces collapsed.
+    CHECK(parseLine("profiles").command == Command::Profiles);
+    CHECK(parseLine("request  profiles").command == Command::RequestProfiles);
+    CHECK(parseLine("REQUEST PROFILES now").error == "unexpected arguments");
+    CHECK(parseLine("PROFILES all").error == "unexpected arguments");
+    CHECK(parseLine("REQUEST").error == "REQUEST needs what to request (PROFILES)");
+    CHECK(parseLine("REQUEST ROOT").error == "unknown permission");
     CHECK(parseLine(std::string(kMaxLine + 1, 'A')).error == "line too long");
 }
 
@@ -103,7 +115,7 @@ struct Harness {
     std::thread worker;
     ControlServer server;
 
-    Harness() {
+    explicit Harness(ControlServer::Handler handler = defaultHandler) {
         listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         socklen_t len;
         sockaddr_un addr = testAddress(len);
@@ -114,7 +126,7 @@ struct Harness {
         opt.idleTimeout = 2s;
         worker = std::thread([this, opt] { runWorker(listenFd, pair[1], opt); });
         // pid -1: no worker process to wait for; no socket file to remove.
-        server.start(ControlHandle{pair[0], -1, {}}, defaultHandler);
+        server.start(ControlHandle{pair[0], -1, {}}, std::move(handler));
     }
 
     ~Harness() {
@@ -307,4 +319,145 @@ TEST_CASE("control: the worker loop runs under its syscall filter", "[control]")
     CHECK(got <= 0);
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
+}
+
+namespace {
+
+Peer peer(std::uint32_t uid, std::string label) {
+    Peer p;
+    p.uid = uid;
+    p.pid = 100;
+    p.label = std::move(label);
+    return p;
+}
+
+audit::Event eventFromLine(const std::string& line) {
+    audit::Event ev;
+    auto rec = audit::parseLine(line);
+    REQUIRE(rec.has_value());
+    ev.timestamp = rec->timestamp;
+    ev.serial = rec->serial;
+    ev.records.push_back(std::move(*rec));
+    return ev;
+}
+
+} // namespace
+
+TEST_CASE("control: permissions are asked once and bound to uid and label", "[control]") {
+    std::vector<Permissions::Pending> asked;
+    Permissions perms([&](const Permissions::Pending& p) { asked.push_back(p); });
+    const Peer claude = peer(1000, "/opt/bin/claude (enforce)");
+
+    CHECK_FALSE(perms.use(claude, "profiles"));
+    CHECK(perms.request(claude, "profiles") == Permissions::State::Pending);
+    CHECK(perms.request(claude, "profiles") == Permissions::State::Pending);
+    REQUIRE(asked.size() == 1); // asking again does not ask the user again
+    CHECK(asked[0].peer.label == "/opt/bin/claude (enforce)");
+    CHECK_FALSE(perms.use(claude, "profiles"));
+
+    perms.decide(asked[0].id, Grant::Once);
+    CHECK(perms.request(claude, "profiles") == Permissions::State::Granted);
+    // Not for the same user under another label, nor another user.
+    CHECK_FALSE(perms.use(peer(1000, "unconfined"), "profiles"));
+    CHECK_FALSE(perms.use(peer(1001, "/opt/bin/claude (enforce)"), "profiles"));
+    CHECK(perms.use(claude, "profiles"));
+    CHECK_FALSE(perms.use(claude, "profiles")); // once: used up
+
+    CHECK(perms.request(claude, "profiles") == Permissions::State::Pending);
+    REQUIRE(asked.size() == 2);
+    perms.decide(asked[1].id, Grant::Session);
+    CHECK(perms.use(claude, "profiles"));
+    CHECK(perms.use(claude, "profiles")); // session: stays
+}
+
+TEST_CASE("control: denials cool down and pending requests are capped", "[control]") {
+    std::vector<Permissions::Pending> asked;
+    Permissions perms([&](const Permissions::Pending& p) { asked.push_back(p); }, 1s, 2);
+    const Peer a = peer(1000, "a");
+    CHECK(perms.request(a, "profiles") == Permissions::State::Pending);
+    perms.decide(asked.back().id, std::nullopt);
+    CHECK(perms.request(a, "profiles") == Permissions::State::Denied);
+    CHECK_FALSE(perms.use(a, "profiles"));
+    perms.decide(asked.back().id, Grant::Session); // a late answer changes nothing
+    CHECK(perms.request(a, "profiles") == Permissions::State::Denied);
+    std::this_thread::sleep_for(1100ms);
+    CHECK(perms.request(a, "profiles") == Permissions::State::Pending); // asks again
+    CHECK(asked.size() == 2);
+
+    CHECK(perms.request(peer(1000, "b"), "profiles") == Permissions::State::Pending);
+    CHECK(perms.request(peer(1000, "c"), "profiles") == Permissions::State::TooMany);
+    CHECK(perms.pendingCount() == 2);
+}
+
+TEST_CASE("control: the profile index counts DENIED and ALLOWED messages", "[control]") {
+    apparmor::ProfileIndex index;
+    std::vector<audit::Event> events{
+        eventFromLine(R"(type=AVC msg=audit(1.0:1): apparmor="DENIED" operation="open" )"
+                      R"(profile="/opt/bin/claude" name="/etc/x" pid=1 comm="c")"),
+        eventFromLine(R"(type=AVC msg=audit(1.0:2): apparmor="DENIED" operation="open" )"
+                      R"(profile="/opt/bin/claude" name="/etc/y" pid=1 comm="c")"),
+        eventFromLine(R"(type=AVC msg=audit(1.0:3): apparmor="ALLOWED" operation="open" )"
+                      R"(profile="/usr/bin/app" name="/etc/z" pid=2 comm="a")"),
+        eventFromLine(R"(type=AVC msg=audit(1.0:4): apparmor="STATUS" operation="profile_load" )"
+                      R"(profile="unconfined" name="/usr/bin/new" pid=3 comm="apparmor_parser")"),
+    };
+    index.add(events);
+    const auto s = index.snapshot();
+    REQUIRE(s.size() == 2);
+    CHECK(s[0] == std::pair<std::string, std::size_t>{"/opt/bin/claude", 2});
+    CHECK(s[1] == std::pair<std::string, std::size_t>{"/usr/bin/app", 1});
+    CHECK(formatProfiles(s) == "2|2 /opt/bin/claude|1 /usr/bin/app");
+    index.reset();
+    CHECK(index.snapshot().empty());
+    CHECK(formatProfiles({}) == "0");
+}
+
+TEST_CASE("control: a long profile list is cut to fit one reply", "[control]") {
+    std::vector<std::pair<std::string, std::size_t>> many;
+    for (int i = 0; i < 200; ++i)
+        many.emplace_back("/usr/bin/some-long-program-name-" + std::to_string(i), 1);
+    many.emplace_back("odd|name", 1);
+    const std::string text = formatProfiles(many);
+    CHECK(text.size() <= kTextSize - 1);
+    CHECK(text.starts_with("201|"));
+    CHECK(text.find("odd|name") == std::string::npos);
+}
+
+TEST_CASE("control: profiles need the user's permission end to end", "[control]") {
+    std::vector<Permissions::Pending> asked;
+    std::mutex m;
+    Permissions perms([&](const Permissions::Pending& p) {
+        std::lock_guard lock(m);
+        asked.push_back(p);
+    });
+    apparmor::ProfileIndex index;
+    index.add(std::vector<audit::Event>{
+        eventFromLine(R"(type=AVC msg=audit(1.0:1): apparmor="DENIED" operation="open" )"
+                      R"(profile="/opt/bin/claude" name="/etc/x" pid=1 comm="c")")});
+    Harness h(makeHandler(perms, index));
+    const std::string path = "@linuxauditmgr-test-" + std::to_string(::getpid());
+
+    ClientResult r = request(path, "PROFILES", 3s);
+    CHECK(r.status == ClientResult::Status::Refused);
+    CHECK(r.text == "permission required");
+
+    r = request(path, "REQUEST PROFILES", 3s);
+    CHECK(r.status == ClientResult::Status::Ok);
+    CHECK(r.text == "pending");
+    std::uint64_t id = 0;
+    {
+        std::lock_guard lock(m);
+        REQUIRE(asked.size() == 1);
+        // The request names this test process as the kernel sees it.
+        CHECK(asked[0].peer.uid == ::getuid());
+        CHECK(asked[0].peer.pid == ::getpid());
+        id = asked[0].id;
+    }
+    perms.decide(id, Grant::Once);
+    CHECK(request(path, "REQUEST PROFILES", 3s).text == "granted");
+
+    r = request(path, "PROFILES", 3s);
+    CHECK(r.status == ClientResult::Status::Ok);
+    CHECK(r.text == "1|1 /opt/bin/claude");
+    CHECK(request(path, "PROFILES", 3s).text == "permission required"); // once
 }

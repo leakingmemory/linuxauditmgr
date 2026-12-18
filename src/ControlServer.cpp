@@ -1,4 +1,6 @@
 #include "ControlServer.h"
+#include "ControlPermissions.h"
+#include "ProfileIndex.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -123,9 +125,53 @@ Response defaultHandler(const Request& r) {
     case Command::Ping:
         return {r.clientId, true, "pong linuxauditmgr " LINUXAUDITMGR_VERSION};
     case Command::Whoami:
+    case Command::RequestProfiles:
+    case Command::Profiles:
         break;
     }
     return {r.clientId, false, "unsupported command"};
+}
+
+std::string formatProfiles(const std::vector<std::pair<std::string, std::size_t>>& profiles) {
+    std::string out = std::to_string(profiles.size());
+    for (const auto& [name, n] : profiles) {
+        // '|' separates entries; a name cannot contain one.
+        std::string clean = sanitize(name, 255);
+        for (char& c : clean)
+            if (c == '|')
+                c = '?';
+        const std::string entry = "|" + std::to_string(n) + " " + clean;
+        if (out.size() + entry.size() > kTextSize - 1)
+            break;
+        out += entry;
+    }
+    return out;
+}
+
+ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index) {
+    return [&perms, &index](const Request& r) -> Response {
+        switch (r.command) {
+        case Command::RequestProfiles:
+            switch (perms.request(r.peer, "profiles")) {
+            case Permissions::State::Granted:
+                return {r.clientId, true, "granted"};
+            case Permissions::State::Pending:
+                return {r.clientId, true, "pending"};
+            case Permissions::State::Denied:
+                return {r.clientId, false, "denied"};
+            case Permissions::State::TooMany:
+                return {r.clientId, false, "too many pending requests"};
+            }
+            break;
+        case Command::Profiles:
+            if (!perms.use(r.peer, "profiles"))
+                return {r.clientId, false, "permission required"};
+            return {r.clientId, true, formatProfiles(index.snapshot())};
+        default:
+            return defaultHandler(r);
+        }
+        return {r.clientId, false, "unsupported command"};
+    };
 }
 
 } // namespace control

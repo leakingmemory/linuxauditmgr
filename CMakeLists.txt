@@ -40,6 +40,8 @@ add_library(auditcore STATIC
     src/ControlWorker.cpp
     src/ControlServer.cpp
     src/ControlClient.cpp
+    src/ControlPermissions.cpp
+    src/ProfileIndex.cpp
 )
 target_include_directories(auditcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(auditcore PRIVATE
@@ -63,6 +65,7 @@ add_executable(linuxauditmgr
     src/AppArmorValidationPanel.cpp
     src/RuleHitsPanel.cpp
     src/AppArmorTab.cpp
+    src/PermissionDialog.cpp
 )
 target_link_libraries(linuxauditmgr PRIVATE auditcore ${wxWidgets_LIBRARIES})
 

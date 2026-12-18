@@ -1,13 +1,20 @@
 #include <wx/wx.h>
 #include <wx/filename.h>
+#if wxUSE_NOTIFICATION_MESSAGE
+#include <wx/notifmsg.h>
+#endif
 
 #include <cstdio>
+#include <memory>
 #include <optional>
 #include <string>
 
+#include "ControlPermissions.h"
 #include "ControlServer.h"
 #include "ControlWorker.h"
 #include "MainFrame.h"
+#include "PermissionDialog.h"
+#include "ProfileIndex.h"
 
 namespace {
 // Set up in main() before wxWidgets starts (the worker must be forked while
@@ -27,9 +34,18 @@ public:
         }
 
         auto* frame = new MainFrame(path);
+        m_frame = frame;
         frame->Show(true);
         if (g_control) {
-            m_control.start(std::move(*g_control), control::defaultHandler);
+            frame->setProfileIndex(&m_profiles);
+            // New permission requests arrive on the control server's thread;
+            // show them on the GUI thread.
+            m_permissions = std::make_unique<control::Permissions>(
+                [this](const control::Permissions::Pending& p) {
+                    CallAfter([this, p] { askPermission(p); });
+                });
+            m_control.start(std::move(*g_control),
+                            control::makeHandler(*m_permissions, m_profiles));
             g_control.reset();
         }
         return true;
@@ -41,6 +57,35 @@ public:
     }
 
 private:
+    // A dialog without a time limit, plus a desktop notification and an
+    // attention request, since the user may be away from the window.
+    void askPermission(const control::Permissions::Pending& p) {
+        if (!m_permissions)
+            return;
+        const std::uint64_t id = p.id;
+        auto* dlg = new PermissionDialog(
+            m_frame, p, [this, id](std::optional<control::Grant> grant) {
+                if (m_permissions)
+                    m_permissions->decide(id, grant);
+            });
+        dlg->Show();
+        dlg->Raise();
+        if (m_frame)
+            m_frame->RequestUserAttention(wxUSER_ATTENTION_ERROR);
+#if wxUSE_NOTIFICATION_MESSAGE
+        wxNotificationMessage note(
+            "linuxauditmgr: permission request",
+            PermissionDialog::describeCaller(p.peer) + " wants to " +
+                PermissionDialog::describePermission(p.what) + ".",
+            m_frame);
+        note.Show(wxNotificationMessage::Timeout_Never);
+#endif
+    }
+
+    wxFrame* m_frame = nullptr;
+    apparmor::ProfileIndex m_profiles;
+    std::unique_ptr<control::Permissions> m_permissions;
+    // Last: stopped (and destroyed) before what its handler uses.
     control::ControlServer m_control;
 };
 

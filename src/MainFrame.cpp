@@ -1,4 +1,5 @@
 #include "MainFrame.h"
+#include "ProfileIndex.h"
 
 #include <algorithm>
 #include <cctype>
@@ -193,6 +194,14 @@ MainFrame::MainFrame(const wxString& initialPath)
     updateButtons();
 }
 
+void MainFrame::setProfileIndex(apparmor::ProfileIndex* index) {
+    m_profileIndex = index;
+    if (m_profileIndex) {
+        m_profileIndex->reset();
+        m_profileIndex->add(m_events);
+    }
+}
+
 MainFrame::~MainFrame() {
     m_tailer.stop();
 }
@@ -242,6 +251,8 @@ void MainFrame::onClear(wxCommandEvent&) {
     const bool live = m_live;
     m_events.clear();
     m_filtered.clear();
+    if (m_profileIndex)
+        m_profileIndex->reset();
 
     m_list->SetItemCount(0);
     m_list->Refresh();
@@ -265,12 +276,16 @@ void MainFrame::appendEvents(std::vector<audit::Event> events, bool reset) {
         m_events.clear();
         m_filtered.clear();
         m_typeChoice->SetSelection(0);
+        if (m_profileIndex)
+            m_profileIndex->reset();
     }
 
     const std::size_t firstNew = m_events.size();
     m_events.insert(m_events.end(),
                     std::make_move_iterator(events.begin()),
                     std::make_move_iterator(events.end()));
+    if (m_profileIndex)
+        m_profileIndex->add(std::span<const audit::Event>(m_events).subspan(firstNew));
 
     // Incrementally extend the filtered view rather than rebuilding it all.
     for (std::size_t i = firstNew; i < m_events.size(); ++i)

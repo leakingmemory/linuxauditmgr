@@ -28,6 +28,10 @@ inline constexpr std::size_t kMaxLine = 1024;
 enum class Command : std::uint32_t {
     Ping = 1,
     Whoami = 2,
+    // Ask the user for permission to list the profiles ("REQUEST PROFILES").
+    RequestProfiles = 3,
+    // The AppArmor profiles with messages in the loaded log; needs permission.
+    Profiles = 4,
 };
 
 // Does the privileged process handle this command?
@@ -58,9 +62,9 @@ std::string sanitize(std::string_view s, std::size_t max);
 
 inline constexpr std::uint32_t kRequestMagic = 0x4c414d51;  // "LAMQ"
 inline constexpr std::uint32_t kResponseMagic = 0x4c414d52; // "LAMR"
-inline constexpr std::uint32_t kVersion = 1;
+inline constexpr std::uint32_t kVersion = 2;
 inline constexpr std::size_t kLabelSize = 256;
-inline constexpr std::size_t kTextSize = 512;
+inline constexpr std::size_t kTextSize = 4096;
 
 struct RequestRecord {
     std::uint32_t magic;

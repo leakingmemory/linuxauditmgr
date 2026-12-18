@@ -2,8 +2,10 @@
 // socket. For people and for agents: every command has a help page, and
 // `help all` prints them all.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -20,6 +22,8 @@ constexpr int kError = 1;
 constexpr int kRefused = 2;
 constexpr int kNotRunning = 3;
 constexpr int kTimeout = 4;
+constexpr int kPermissionRequired = 5;
+constexpr int kPending = 6;
 
 constexpr std::string_view kOverview = R"HELP(linuxauditmgr-ctl: talk to a running linuxauditmgr
 
@@ -38,12 +42,24 @@ Commands:
             version.
   whoami    Print how linuxauditmgr sees you: your uid, gid, pid and AppArmor
             label (profile), as the kernel reports them for the connection.
+  request profiles
+            Ask the user for permission to use `profiles`. The user answers
+            in a dialog in linuxauditmgr; --wait waits for the answer.
+  profiles  List the AppArmor profiles with messages in the audit log loaded
+            in linuxauditmgr, with message counts. Needs permission first.
+
+Permissions: some commands need the user's approval. Run
+`linuxauditmgr-ctl request <what> --wait`, then the command. A permission is
+for your user *and* your AppArmor label (see `whoami`), and lasts for one use
+or until linuxauditmgr exits, as the user chose.
 
 Options:
   --socket PATH     The control socket (default /run/linuxauditmgr/control.sock,
                     or $LINUXAUDITMGR_SOCKET). A path starting with '@' is a
                     socket in the abstract namespace.
-  --timeout SECONDS How long to wait for the reply (default 5).
+  --timeout SECONDS How long to wait for the reply (default 5). With
+                    `request --wait`: how long to wait for the user's answer
+                    overall (default: no limit).
   --json            Print the result as one JSON object instead of text.
   -h, --help        Help for the tool, or for a command after its name.
   -V, --version     Print this tool's version.
@@ -56,6 +72,8 @@ Exit status:
   3  Not running: no linuxauditmgr serves the socket. It only opens the socket
      when running as root, not from a snap.
   4  Timeout: no reply in time.
+  5  Permission required: run `linuxauditmgr-ctl request <what>` first.
+  6  Pending: the user has not answered the permission request yet.
 Errors and refusals are explained on standard error.
 
 Run `linuxauditmgr-ctl help <command>` for a command's details, or
@@ -107,6 +125,66 @@ Example:
   linuxauditmgr-ctl whoami --json
 )HELP";
 
+constexpr std::string_view kRequest = R"HELP(linuxauditmgr-ctl request: ask the user for a permission
+
+Usage:
+  linuxauditmgr-ctl [--socket PATH] [--timeout SECONDS] [--json] request <what> [--wait]
+
+<what> is the permission:
+  profiles   use `linuxauditmgr-ctl profiles`
+
+linuxauditmgr shows the user a dialog (and a desktop notification) naming
+you by uid, pid and AppArmor label, as the kernel reports them; you cannot add
+text to it. The user chooses Deny, Allow once (one use) or Allow until
+linuxauditmgr exits. There is no time limit: the user may be away.
+
+Asking again is safe: it reports the state of your request instead of asking
+twice. After a denial, requests are answered "denied" for 30 seconds.
+
+  --wait     Wait until the user answers (checks once a second). Without it,
+             the command reports the state at once.
+  --timeout  With --wait: give up after this many seconds (default: never).
+
+Output:
+  text:   granted | pending | denied
+  --json: {"command": "request", "permission": "profiles", "status": "ok",
+           "state": "granted"}   (state: granted, pending or denied)
+
+Exit status: 0 granted, 2 denied (or too many requests waiting), 6 still
+pending (without --wait), 4 gave up waiting (--wait with --timeout), 3 not
+running, 1 other errors.
+
+Examples:
+  linuxauditmgr-ctl request profiles --wait && linuxauditmgr-ctl profiles
+  linuxauditmgr-ctl request profiles --json
+)HELP";
+
+constexpr std::string_view kProfiles = R"HELP(linuxauditmgr-ctl profiles: AppArmor profiles with log messages
+
+Usage:
+  linuxauditmgr-ctl [--socket PATH] [--timeout SECONDS] [--json] profiles
+
+Lists the AppArmor profiles that have DENIED or ALLOWED messages in the audit
+log the user has loaded in linuxauditmgr (whatever log it shows, including
+lines added by live follow), with how many messages each has, most first.
+
+Needs permission: run `linuxauditmgr-ctl request profiles --wait` first. A
+permission granted "once" is used up by one `profiles`.
+
+Output:
+  text:   one line per profile, "<messages> <profile>", e.g.
+            12 /opt/bin/claude
+             3 /usr/bin/foo
+          nothing when no profile has messages. If the list was cut to fit
+          one reply, a note on standard error says how many were left out.
+  --json: {"command": "profiles", "status": "ok", "total": 2,
+           "truncated": false, "profiles": [{"profile": "/opt/bin/claude",
+           "messages": 12}, ...]}
+
+Exit status: 0 OK, 5 permission required, 3 not running, 4 no reply in
+time, 1 other errors.
+)HELP";
+
 struct Command {
     std::string_view name;
     std::string_view request; // the line sent to the service
@@ -116,6 +194,17 @@ struct Command {
 constexpr Command kCommands[] = {
     {"ping", "PING", kPing},
     {"whoami", "WHOAMI", kWhoami},
+    {"request", "REQUEST", kRequest},
+    {"profiles", "PROFILES", kProfiles},
+};
+
+// Permissions `request` can ask for: the argument and the request line.
+struct Permission {
+    std::string_view name;
+    std::string_view request;
+};
+constexpr Permission kPermissions[] = {
+    {"profiles", "REQUEST PROFILES"},
 };
 
 const Command* find(std::string_view name) {
@@ -193,6 +282,8 @@ int main(int argc, char** argv) {
     double timeoutSecs = 5;
     bool json = false;
     bool help = false;
+    bool wait = false;
+    bool timeoutSet = false;
     std::vector<std::string_view> words;
 
     // The command, if any, so usage errors can point at its help page.
@@ -218,6 +309,8 @@ int main(int argc, char** argv) {
             return kOk;
         } else if (a == "--json") {
             json = true;
+        } else if (a == "--wait") {
+            wait = true;
         } else if (a == "--socket") {
             const auto* v = value(a);
             if (!v || v->empty())
@@ -230,6 +323,7 @@ int main(int argc, char** argv) {
             char* end = nullptr;
             const std::string s(*v);
             timeoutSecs = std::strtod(s.c_str(), &end);
+            timeoutSet = true;
             if (end == s.c_str() || *end != '\0' || !(timeoutSecs > 0) || timeoutSecs > 3600)
                 return usage("--timeout is a number of seconds (more than 0, at most 3600), "
                              "not \"" + s + "\"",
@@ -273,13 +367,54 @@ int main(int argc, char** argv) {
                      std::string(words[0]).c_str(), commandList().c_str());
         return kError;
     }
-    if (words.size() > 1)
-        return usage("unexpected argument \"" + std::string(words[1]) + "\"", cmd->name);
-
-    const auto timeout = std::chrono::milliseconds(static_cast<long long>(timeoutSecs * 1000));
-    const control::ClientResult r = control::request(socketPath, cmd->request, timeout);
+    // `request` takes the permission's name; nothing else takes arguments.
+    std::string requestLine(cmd->request);
+    std::string_view permission;
+    if (cmd->name == "request") {
+        if (words.size() < 2)
+            return usage("request needs the permission to ask for (profiles)", cmd->name);
+        for (const auto& p : kPermissions)
+            if (p.name == words[1]) {
+                permission = p.name;
+                requestLine = std::string(p.request);
+            }
+        if (permission.empty())
+            return usage("there is no permission \"" + std::string(words[1]) +
+                             "\"; the permissions are: profiles",
+                         cmd->name);
+        if (words.size() > 2)
+            return usage("unexpected argument \"" + std::string(words[2]) + "\"", cmd->name);
+    } else {
+        if (words.size() > 1)
+            return usage("unexpected argument \"" + std::string(words[1]) + "\"", cmd->name);
+        if (wait)
+            return usage("--wait is only for `request`", cmd->name);
+    }
 
     using Status = control::ClientResult::Status;
+    using Clock = std::chrono::steady_clock;
+    const auto timeout = std::chrono::milliseconds(static_cast<long long>(timeoutSecs * 1000));
+    // One reply waits at most 5 s; with `request --wait`, --timeout bounds
+    // the whole wait instead.
+    const bool waiting = wait && cmd->name == "request";
+    const auto perReply = waiting ? std::chrono::milliseconds(5000) : timeout;
+    const auto deadline = Clock::now() + timeout;
+    control::ClientResult r = control::request(socketPath, requestLine, perReply);
+    bool told = false;
+    while (waiting && r.status == Status::Ok && r.text == "pending") {
+        if (timeoutSet && Clock::now() >= deadline) {
+            r = {Status::Timeout, "the user has not answered the permission request yet"};
+            break;
+        }
+        if (!told && !json) {
+            std::fprintf(stderr, "linuxauditmgr-ctl: waiting for the user to answer the "
+                                 "permission request in linuxauditmgr...\n");
+            told = true;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        r = control::request(socketPath, requestLine, perReply);
+    }
+
     const char* status = "error";
     int code = kError;
     switch (r.status) {
@@ -289,30 +424,96 @@ int main(int argc, char** argv) {
     case Status::Timeout: status = "timeout"; code = kTimeout; break;
     case Status::Failed: break;
     }
+    if (r.status == Status::Refused && r.text == "permission required") {
+        status = "permission-required";
+        code = kPermissionRequired;
+        r.text = "permission required: run `linuxauditmgr-ctl request " +
+                 std::string(cmd->name) + " --wait` first";
+    }
+    // request: "denied" is an answer, not an error.
+    std::string state;
+    if (cmd->name == "request") {
+        if (r.status == Status::Ok)
+            state = r.text; // granted or pending
+        else if (r.status == Status::Refused && r.text == "denied")
+            state = "denied";
+        if (state == "pending")
+            code = kPending;
+    }
+
+    // profiles: "<total>|<messages> <profile>|..."
+    std::vector<std::pair<std::string, std::string>> profiles; // (messages, name)
+    std::size_t total = 0;
+    if (cmd->name == "profiles" && r.status == Status::Ok) {
+        std::string_view rest = r.text;
+        const auto bar = rest.find('|');
+        total = std::strtoul(std::string(rest.substr(0, bar)).c_str(), nullptr, 10);
+        rest = bar == std::string_view::npos ? std::string_view{} : rest.substr(bar + 1);
+        while (!rest.empty()) {
+            const auto next = rest.find('|');
+            const std::string_view entry = rest.substr(0, next);
+            const auto space = entry.find(' ');
+            if (space != std::string_view::npos)
+                profiles.emplace_back(std::string(entry.substr(0, space)),
+                                      std::string(entry.substr(space + 1)));
+            rest = next == std::string_view::npos ? std::string_view{} : rest.substr(next + 1);
+        }
+    }
 
     if (json) {
-        std::string out = "{\"command\": " + jsonString(cmd->name) +
-                          ", \"status\": " + jsonString(status);
-        if (r.status == Status::Ok) {
+        std::string out = "{\"command\": " + jsonString(cmd->name);
+        if (!permission.empty())
+            out += ", \"permission\": " + jsonString(permission);
+        out += ", \"status\": " + jsonString(status);
+        if (!state.empty())
+            out += ", \"state\": " + jsonString(state);
+        if (cmd->name == "profiles" && r.status == Status::Ok) {
+            out += ", \"total\": " + std::to_string(total);
+            out += std::string(", \"truncated\": ") + (profiles.size() < total ? "true" : "false");
+            out += ", \"profiles\": [";
+            for (std::size_t i = 0; i < profiles.size(); ++i) {
+                if (i)
+                    out += ", ";
+                out += "{\"profile\": " + jsonString(profiles[i].second) +
+                       ", \"messages\": " + profiles[i].first + "}";
+            }
+            out += "]";
+        } else if (r.status == Status::Ok) {
             if (cmd->name == "whoami")
                 out += whoamiFields(r.text);
             out += ", \"reply\": " + jsonString(r.text);
-        } else {
+        } else if (state.empty()) {
             out += ", \"error\": " + jsonString(r.text);
         }
         out += "}\n";
         std::fwrite(out.data(), 1, out.size(), stdout);
         return code;
     }
+    if (!state.empty()) {
+        std::printf("%s\n", state.c_str());
+        return code;
+    }
     if (r.status != Status::Ok) {
         std::fprintf(stderr, "linuxauditmgr-ctl: %s%s\n",
-                     r.status == Status::Refused ? "linuxauditmgr refused the request: " : "",
+                     r.status == Status::Refused && code == kRefused
+                         ? "linuxauditmgr refused the request: "
+                         : "",
                      r.text.c_str());
         return code;
     }
-    if (cmd->name == "ping")
+    if (cmd->name == "ping") {
         std::printf("linuxauditmgr is running: %s\n", r.text.c_str());
-    else
+    } else if (cmd->name == "profiles") {
+        std::size_t width = 1;
+        for (const auto& [n, _] : profiles)
+            width = std::max(width, n.size());
+        for (const auto& [n, name] : profiles)
+            std::printf("%*s %s\n", static_cast<int>(width), n.c_str(), name.c_str());
+        if (profiles.size() < total)
+            std::fprintf(stderr, "linuxauditmgr-ctl: %zu more profiles did not fit in the reply\n",
+                         total - profiles.size());
+    } else {
         std::printf("%s\n", r.text.c_str());
+    }
     return kOk;
 }

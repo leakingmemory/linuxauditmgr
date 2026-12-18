@@ -5,8 +5,12 @@
 // sends the replies back. It never sees what clients sent, only records the
 // worker built from commands it parsed.
 
+#include <cstddef>
 #include <functional>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "ControlProtocol.h"
 #include "ControlWorker.h"
@@ -45,5 +49,27 @@ private:
 
 // The default answers: PING replies with the program and its version.
 Response defaultHandler(const Request& r);
+
+} // namespace control
+
+namespace apparmor {
+class ProfileIndex;
+}
+
+namespace control {
+
+class Permissions;
+
+// The full answers: the defaults, plus REQUEST PROFILES (asks the user
+// through `perms`) and PROFILES (needs a grant; lists `index`).
+//   REQUEST PROFILES -> "OK granted" | "OK pending" | "ERR denied"
+//                       | "ERR too many pending requests"
+//   PROFILES         -> "OK <total>|<messages> <profile>|..." (most messages
+//                       first; fewer entries than <total> when cut to fit)
+//                       | "ERR permission required"
+ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index);
+
+// The PROFILES reply text, cut to fit a reply.
+std::string formatProfiles(const std::vector<std::pair<std::string, std::size_t>>& profiles);
 
 } // namespace control

@@ -277,10 +277,22 @@ command and prints the reply:
 linuxauditmgr-ctl ping          # is it running? prints its version
 linuxauditmgr-ctl whoami --json # your uid, gid, pid and AppArmor label as seen
 linuxauditmgr-ctl help all      # every command, option and exit status
+linuxauditmgr-ctl request profiles --wait && linuxauditmgr-ctl profiles
 ```
 
-Exit status: 0 OK, 1 error, 2 refused by the service, 3 not running,
-4 timeout. `--socket PATH` (or `$LINUXAUDITMGR_SOCKET`) picks another socket;
+Some commands need your approval. `request <what>` makes linuxauditmgr show a
+dialog (plus a desktop notification) naming the caller by uid, pid and
+AppArmor label, as the kernel reports them; callers cannot add text of their
+own. You choose **Deny**, **Allow once** or **Allow until linuxauditmgr
+exits**. A grant is for that user *and* that AppArmor label only. The dialog
+has no time limit, since an agent may ask while you are away; after a denial
+the same caller is told "denied" for 30 seconds before it can ask again.
+
+`profiles` lists the AppArmor profiles with DENIED or ALLOWED messages in the
+log loaded in the window, with message counts.
+
+Exit status: 0 OK, 1 error, 2 refused (or denied), 3 not running, 4 timeout,
+5 permission required, 6 request still pending. `--socket PATH` (or `$LINUXAUDITMGR_SOCKET`) picks another socket;
 `--json` prints one JSON object. The help is written so an agent can learn the
 tool from `--help` alone.
 

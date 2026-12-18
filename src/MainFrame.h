@@ -9,6 +9,9 @@
 #include "LogTailer.h"
 
 class AppArmorTab;
+namespace apparmor {
+class ProfileIndex;
+}
 
 // Main application window: controls to load / live-follow an audit log, a
 // virtual list of decoded events, and a detail pane for the selected event.
@@ -16,6 +19,9 @@ class MainFrame : public wxFrame {
 public:
     explicit MainFrame(const wxString& initialPath);
     ~MainFrame() override;
+
+    // Keep `index` in step with the loaded events (for the control socket).
+    void setProfileIndex(apparmor::ProfileIndex* index);
 
 private:
     // Virtual list callbacks.
@@ -55,6 +61,8 @@ private:
 
     std::vector<audit::Event> m_events;     // all loaded events
     std::vector<std::size_t>  m_filtered;   // indices into m_events that match
+
+    apparmor::ProfileIndex* m_profileIndex = nullptr;
 
     LogTailer m_tailer;
     bool      m_live = false;

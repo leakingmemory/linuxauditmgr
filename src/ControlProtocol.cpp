@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace control {
 
@@ -33,8 +34,8 @@ std::optional<std::string> read(const char (&src)[N]) {
 }
 
 bool validCommand(std::uint32_t c) {
-    return c == static_cast<std::uint32_t>(Command::Ping) ||
-           c == static_cast<std::uint32_t>(Command::Whoami);
+    return c >= static_cast<std::uint32_t>(Command::Ping) &&
+           c <= static_cast<std::uint32_t>(Command::Profiles);
 }
 
 } // namespace
@@ -59,30 +60,52 @@ ParsedLine parseLine(std::string_view line) {
         line.remove_suffix(1);
     if (line.size() > kMaxLine)
         return {std::nullopt, "line too long"};
+    // Words of letters and digits, upper-cased, separated by spaces.
+    std::vector<std::string> words;
     std::string word;
     for (char c : line) {
         const bool alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                            (c >= '0' && c <= '9');
         if (!alnum && c != ' ')
             return {std::nullopt, "invalid characters"};
-        if (c != ' ')
+        if (c != ' ') {
             word.push_back(static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c));
-        else if (!word.empty())
-            break;
+        } else if (!word.empty()) {
+            words.push_back(std::move(word));
+            word.clear();
+        }
     }
-    // Everything after the first word must be spaces: no command takes
-    // arguments yet.
-    const auto first = line.find_first_not_of(' ');
-    if (first == std::string_view::npos)
+    if (!word.empty())
+        words.push_back(std::move(word));
+    if (words.empty())
         return {std::nullopt, "empty request"};
-    const auto end = line.find(' ', first);
-    if (end != std::string_view::npos &&
-        line.find_first_not_of(' ', end) != std::string_view::npos)
-        return {std::nullopt, "unexpected arguments"};
-    if (word == "PING")
-        return {Command::Ping, {}};
-    if (word == "WHOAMI")
-        return {Command::Whoami, {}};
+
+    // Every command is a fixed phrase; none takes free arguments.
+    struct Phrase {
+        std::string_view text;
+        Command command;
+    };
+    static constexpr Phrase kPhrases[] = {
+        {"PING", Command::Ping},
+        {"WHOAMI", Command::Whoami},
+        {"PROFILES", Command::Profiles},
+        {"REQUEST PROFILES", Command::RequestProfiles},
+    };
+    std::string joined;
+    for (const auto& w : words) {
+        if (!joined.empty())
+            joined += ' ';
+        joined += w;
+    }
+    for (const auto& p : kPhrases)
+        if (joined == p.text)
+            return {p.command, {}};
+    for (const auto& p : kPhrases)
+        if (joined.starts_with(std::string(p.text) + ' '))
+            return {std::nullopt, "unexpected arguments"};
+    if (words[0] == "REQUEST")
+        return {std::nullopt, words.size() == 1 ? "REQUEST needs what to request (PROFILES)"
+                                                : "unknown permission"};
     return {std::nullopt, "unknown command"};
 }
 
