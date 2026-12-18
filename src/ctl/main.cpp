@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "ControlClient.h"
+#include "ControlProtocol.h"
 #include "ControlWorker.h"
 
 namespace {
@@ -47,9 +48,16 @@ Commands:
             in a dialog in linuxauditmgr; --wait waits for the answer.
   profiles  List the AppArmor profiles with messages in the audit log loaded
             in linuxauditmgr, with message counts. Needs permission first.
+  request logs <profile>
+            Ask the user for permission to read one profile's raw messages.
+  logs <profile>
+            Print the raw audit records of a profile's messages in the loaded
+            log. Needs that profile's permission first.
 
 Permissions: some commands need the user's approval. Run
-`linuxauditmgr-ctl request <what> --wait`, then the command. A permission is
+`linuxauditmgr-ctl request <what> --wait`, then the command (`request
+profiles` for `profiles`; `request logs <profile>` for `logs <profile>`, once
+per profile). A permission is
 for your user *and* your AppArmor label (see `whoami`), and lasts for one use
 or until linuxauditmgr exits, as the user chose.
 
@@ -131,7 +139,10 @@ Usage:
   linuxauditmgr-ctl [--socket PATH] [--timeout SECONDS] [--json] request <what> [--wait]
 
 <what> is the permission:
-  profiles   use `linuxauditmgr-ctl profiles`
+  profiles          use `linuxauditmgr-ctl profiles`
+  logs <profile>    use `linuxauditmgr-ctl logs <profile>`, for that one
+                    profile, which must have messages in the loaded log
+                    (otherwise the request is refused without asking: exit 2)
 
 linuxauditmgr shows the user a dialog (and a desktop notification) naming
 you by uid, pid and AppArmor label, as the kernel reports them; you cannot add
@@ -154,8 +165,12 @@ Exit status: 0 granted, 2 denied (or too many requests waiting), 6 still
 pending (without --wait), 4 gave up waiting (--wait with --timeout), 3 not
 running, 1 other errors.
 
+Allow once means one use: one `profiles` call, or one read of a profile's
+logs (`logs` pages through them within 10 minutes).
+
 Examples:
   linuxauditmgr-ctl request profiles --wait && linuxauditmgr-ctl profiles
+  linuxauditmgr-ctl request logs /opt/bin/claude --wait
   linuxauditmgr-ctl request profiles --json
 )HELP";
 
@@ -185,6 +200,34 @@ Exit status: 0 OK, 5 permission required, 3 not running, 4 no reply in
 time, 1 other errors.
 )HELP";
 
+constexpr std::string_view kLogs = R"HELP(linuxauditmgr-ctl logs: a profile's raw audit messages
+
+Usage:
+  linuxauditmgr-ctl [--socket PATH] [--timeout SECONDS] [--json] logs <profile>
+
+Prints the raw audit records of every DENIED or ALLOWED message of AppArmor
+profile <profile> in the log loaded in linuxauditmgr, oldest first: for each
+event, all its records (AVC, SYSCALL, PROCTITLE, ...) exactly as in the log,
+one per line. At most the newest 20000 events per profile are kept. <profile>
+is a name as `profiles` prints it, e.g. /opt/bin/claude.
+
+Needs permission for that profile: `linuxauditmgr-ctl request logs <profile>
+--wait` first. A permission granted "once" covers one complete `logs` read.
+
+Output:
+  text:   the raw records; events follow each other as in audit.log.
+  --json: {"command": "logs", "profile": "<profile>", "status": "ok",
+           "total": <events>, "entries": ["<one event's records>", ...]}
+
+Exit status: 0 OK, 5 permission required, 2 refused (e.g. the profile has
+no messages in the loaded log), 3 not running, 4 no reply in time, 1 other
+errors.
+
+Example:
+  linuxauditmgr-ctl request logs /opt/bin/claude --wait &&
+    linuxauditmgr-ctl logs /opt/bin/claude
+)HELP";
+
 struct Command {
     std::string_view name;
     std::string_view request; // the line sent to the service
@@ -196,6 +239,7 @@ constexpr Command kCommands[] = {
     {"whoami", "WHOAMI", kWhoami},
     {"request", "REQUEST", kRequest},
     {"profiles", "PROFILES", kProfiles},
+    {"logs", "LOGS", kLogs},
 };
 
 // Permissions `request` can ask for: the argument and the request line.
@@ -205,6 +249,7 @@ struct Permission {
 };
 constexpr Permission kPermissions[] = {
     {"profiles", "REQUEST PROFILES"},
+    {"logs", "REQUEST LOGS"}, // + the hex-encoded profile
 };
 
 const Command* find(std::string_view name) {
@@ -270,6 +315,97 @@ int usage(const std::string& msg, std::string_view page) {
     std::fprintf(stderr, "linuxauditmgr-ctl: %s (see linuxauditmgr-ctl %s--help)\n",
                  msg.c_str(), page.empty() ? "" : (std::string(page) + " ").c_str());
     return kError;
+}
+
+// `logs <profile>`: page through LOGS until the end.
+int readLogs(const std::string& socketPath, const std::string& profile, double timeoutSecs,
+             bool json) {
+    using Status = control::ClientResult::Status;
+    const auto timeout = std::chrono::milliseconds(static_cast<long long>(timeoutSecs * 1000));
+    const std::string hex = control::hexEncode(profile);
+    std::vector<std::string> entries;
+    std::size_t total = 0;
+    std::size_t start = 0;
+    for (;;) {
+        const control::ClientResult r = control::request(
+            socketPath, "LOGS " + hex + " " + std::to_string(start), timeout);
+        if (r.status != Status::Ok) {
+            int code = kError;
+            const char* status = "error";
+            std::string text = r.text;
+            switch (r.status) {
+            case Status::Refused:
+                code = kRefused;
+                status = "refused";
+                if (r.text == "permission required") {
+                    code = kPermissionRequired;
+                    status = "permission-required";
+                    text = "permission required: run `linuxauditmgr-ctl request logs " + profile +
+                           " --wait` first";
+                }
+                break;
+            case Status::NotRunning: code = kNotRunning; status = "not-running"; break;
+            case Status::Timeout: code = kTimeout; status = "timeout"; break;
+            default: break;
+            }
+            if (start > 0)
+                text += " (after " + std::to_string(entries.size()) + " entries)";
+            if (json)
+                std::printf("{\"command\": \"logs\", \"profile\": %s, \"status\": %s, "
+                            "\"error\": %s}\n",
+                            jsonString(profile).c_str(), jsonString(status).c_str(),
+                            jsonString(text).c_str());
+            else
+                std::fprintf(stderr, "linuxauditmgr-ctl: %s%s\n",
+                             code == kRefused ? "linuxauditmgr refused the request: " : "",
+                             text.c_str());
+            return code;
+        }
+        // "<total> <next> <entry> ..."
+        std::vector<std::string_view> parts;
+        std::string_view rest = r.text;
+        while (!rest.empty()) {
+            const auto sp = rest.find(' ');
+            parts.push_back(rest.substr(0, sp));
+            rest = sp == std::string_view::npos ? std::string_view{} : rest.substr(sp + 1);
+        }
+        if (parts.size() < 2) {
+            std::fprintf(stderr, "linuxauditmgr-ctl: malformed reply from linuxauditmgr\n");
+            return kError;
+        }
+        total = std::strtoul(std::string(parts[0]).c_str(), nullptr, 10);
+        const std::size_t next = std::strtoul(std::string(parts[1]).c_str(), nullptr, 10);
+        for (std::size_t i = 2; i < parts.size(); ++i) {
+            auto e = control::base64Decode(parts[i]);
+            if (!e) {
+                std::fprintf(stderr, "linuxauditmgr-ctl: malformed entry from linuxauditmgr\n");
+                return kError;
+            }
+            if (json)
+                entries.push_back(std::move(*e));
+            else
+                std::printf("%s\n", e->c_str());
+        }
+        if (!json)
+            entries.resize(entries.size() + (parts.size() - 2));
+        // Done at the end, or if the log shrank (cleared or reloaded).
+        if (next >= total || next <= start)
+            break;
+        start = next;
+    }
+    if (json) {
+        std::string out = "{\"command\": \"logs\", \"profile\": " + jsonString(profile) +
+                          ", \"status\": \"ok\", \"total\": " + std::to_string(total) +
+                          ", \"entries\": [";
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (i)
+                out += ", ";
+            out += jsonString(entries[i]);
+        }
+        out += "]}\n";
+        std::fwrite(out.data(), 1, out.size(), stdout);
+    }
+    return kOk;
 }
 
 } // namespace
@@ -370,9 +506,24 @@ int main(int argc, char** argv) {
     // `request` takes the permission's name; nothing else takes arguments.
     std::string requestLine(cmd->request);
     std::string_view permission;
+    std::string profile; // request logs <profile>, logs <profile>
+    auto takeProfile = [&](std::size_t at) -> std::string {
+        if (words.size() <= at)
+            return "needs the profile name (as `profiles` prints it)";
+        profile = std::string(words[at]);
+        if (profile.size() > control::kMaxArg)
+            return "the profile name is longer than 255 bytes";
+        for (char c : profile)
+            if (c < 0x20 || c > 0x7e)
+                return "the profile name must be printable ASCII";
+        if (words.size() > at + 1)
+            return "unexpected argument \"" + std::string(words[at + 1]) + "\"";
+        return {};
+    };
     if (cmd->name == "request") {
         if (words.size() < 2)
-            return usage("request needs the permission to ask for (profiles)", cmd->name);
+            return usage("request needs the permission to ask for (profiles, logs <profile>)",
+                         cmd->name);
         for (const auto& p : kPermissions)
             if (p.name == words[1]) {
                 permission = p.name;
@@ -380,10 +531,21 @@ int main(int argc, char** argv) {
             }
         if (permission.empty())
             return usage("there is no permission \"" + std::string(words[1]) +
-                             "\"; the permissions are: profiles",
+                             "\"; the permissions are: profiles, logs <profile>",
                          cmd->name);
-        if (words.size() > 2)
+        if (permission == "logs") {
+            if (auto err = takeProfile(2); !err.empty())
+                return usage("request logs " + err, cmd->name);
+            requestLine += " " + control::hexEncode(profile);
+        } else if (words.size() > 2) {
             return usage("unexpected argument \"" + std::string(words[2]) + "\"", cmd->name);
+        }
+    } else if (cmd->name == "logs") {
+        if (auto err = takeProfile(1); !err.empty())
+            return usage("logs " + err, cmd->name);
+        if (wait)
+            return usage("--wait is only for `request`", cmd->name);
+        return readLogs(socketPath, profile, timeoutSecs, json);
     } else {
         if (words.size() > 1)
             return usage("unexpected argument \"" + std::string(words[1]) + "\"", cmd->name);

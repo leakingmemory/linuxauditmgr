@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <sstream>
 #include <string>
 #include <mutex>
 #include <thread>
@@ -46,6 +47,24 @@ TEST_CASE("control: request lines are parsed strictly", "[control]") {
     CHECK(parseLine("PROFILES all").error == "unexpected arguments");
     CHECK(parseLine("REQUEST").error == "REQUEST needs what to request (PROFILES)");
     CHECK(parseLine("REQUEST ROOT").error == "unknown permission");
+    // Arguments: a hex profile name (decoded, printable only) and a start.
+    const std::string claude = hexEncode("/opt/bin/claude");
+    auto p = parseLine("REQUEST LOGS " + claude);
+    CHECK(p.command == Command::RequestLogs);
+    CHECK(p.arg == "/opt/bin/claude");
+    p = parseLine("logs " + claude + " 42");
+    CHECK(p.command == Command::Logs);
+    CHECK(p.arg == "/opt/bin/claude");
+    CHECK(p.start == 42);
+    CHECK(parseLine("LOGS " + claude).start == 0);
+    CHECK(parseLine("LOGS").error == "LOGS needs the profile name, hex-encoded");
+    CHECK(parseLine("LOGS " + claude + " 1 2").error == "unexpected arguments");
+    CHECK(parseLine("LOGS 0a").error == "the profile name must be printable ASCII");
+    CHECK(parseLine("LOGS 4g").error == "the profile name must be hex, at most 255 bytes");
+    CHECK(parseLine("LOGS abc").error == "the profile name must be hex, at most 255 bytes");
+    CHECK(parseLine("LOGS " + std::string(512, 'a')).error ==
+          "the profile name must be hex, at most 255 bytes");
+    CHECK(parseLine("LOGS " + claude + " x1").error == "the start must be a number");
     CHECK(parseLine(std::string(kMaxLine + 1, 'A')).error == "line too long");
 }
 
@@ -55,7 +74,7 @@ TEST_CASE("control: sanitize keeps printable ASCII only", "[control]") {
 }
 
 TEST_CASE("control: internal records round-trip and reject tampering", "[control]") {
-    Request r{7, Command::Ping, Peer{1000, 1001, 42, "/usr/bin/foo (enforce)"}};
+    Request r{7, Command::Ping, Peer{1000, 1001, 42, "/usr/bin/foo (enforce)"}, {}, 0};
     RequestRecord rec = encodeRequest(r);
     auto back = decodeRequest(&rec, sizeof rec);
     REQUIRE(back);
@@ -80,7 +99,7 @@ TEST_CASE("control: internal records round-trip and reject tampering", "[control
     CHECK_FALSE(decodeRequest(&bad, sizeof bad));           // control character
 
     // A label with odd bytes is sanitized on the way in.
-    Request odd{1, Command::Ping, Peer{0, 0, 0, "a\nb"}};
+    Request odd{1, Command::Ping, Peer{0, 0, 0, "a\nb"}, {}, 0};
     RequestRecord oddRec = encodeRequest(odd);
     CHECK(decodeRequest(&oddRec, sizeof oddRec)->peer.label == "a?b");
 
@@ -412,6 +431,58 @@ TEST_CASE("control: the profile index counts DENIED and ALLOWED messages", "[con
     CHECK(formatProfiles({}) == "0");
 }
 
+TEST_CASE("control: base64 and hex round-trip", "[control]") {
+    for (const std::string& s : std::vector<std::string>{"", "a", "ab", "abc", "abcd", std::string("\x00\x1d\xff\n", 4)}) {
+        CHECK(base64Decode(base64Encode(s)) == s);
+    }
+    CHECK(base64Encode("foobar") == "Zm9vYmFy");
+    CHECK(base64Encode("fo") == "Zm8=");
+    CHECK_FALSE(base64Decode("Zm8").has_value());
+    CHECK_FALSE(base64Decode("Zm*=").has_value());
+    CHECK_FALSE(base64Decode("Z=8=").has_value());
+    CHECK(hexEncode("/a") == "2f61");
+}
+
+TEST_CASE("control: a read lease covers the pages of one read", "[control]") {
+    std::vector<Permissions::Pending> asked;
+    Permissions perms([&](const Permissions::Pending& p) { asked.push_back(p); });
+    const Peer a = peer(1000, "a");
+    CHECK_FALSE(perms.useForRead(a, "logs:x", true));
+    perms.request(a, "logs:x");
+    perms.decide(asked.back().id, Grant::Once);
+    CHECK_FALSE(perms.useForRead(a, "logs:x", false)); // must start at the first page
+    CHECK(perms.useForRead(a, "logs:x", true));
+    CHECK(perms.useForRead(a, "logs:x", false));
+    CHECK(perms.useForRead(a, "logs:x", false));
+    CHECK_FALSE(perms.useForRead(a, "logs:x", true)); // a second read: used up
+    CHECK_FALSE(perms.useForRead(a, "logs:x", false));
+    // Per profile: a grant for x is not one for y.
+    perms.request(a, "logs:x");
+    perms.decide(asked.back().id, Grant::Session);
+    CHECK(perms.useForRead(a, "logs:x", true));
+    CHECK(perms.useForRead(a, "logs:x", true));
+    CHECK_FALSE(perms.useForRead(a, "logs:y", true));
+}
+
+TEST_CASE("control: log pages fit a reply and always advance", "[control]") {
+    std::vector<std::string> entries;
+    for (int i = 0; i < 100; ++i)
+        entries.push_back("type=AVC msg=audit(1.0:" + std::to_string(i) + "): " +
+                          std::string(500, 'x'));
+    const std::string page = formatLogsPage(250, 10, entries);
+    CHECK(page.size() <= kTextSize - 1);
+    CHECK(page.starts_with("250 "));
+    const auto next = std::stoul(page.substr(4, page.find(' ', 4) - 4));
+    CHECK(next > 10);
+    CHECK(next < 110); // cut to fit: not all 100
+    const std::vector<std::string> huge{std::string(100000, 'y')};
+    const std::string one = formatLogsPage(1, 0, huge);
+    CHECK(one.size() <= kTextSize - 1);
+    CHECK(one.starts_with("1 1 "));
+    CHECK(base64Decode(one.substr(4))->ends_with("[entry truncated]"));
+    CHECK(formatLogsPage(0, 0, {}) == "0 0");
+}
+
 TEST_CASE("control: a long profile list is cut to fit one reply", "[control]") {
     std::vector<std::pair<std::string, std::size_t>> many;
     for (int i = 0; i < 200; ++i)
@@ -460,4 +531,70 @@ TEST_CASE("control: profiles need the user's permission end to end", "[control]"
     CHECK(r.status == ClientResult::Status::Ok);
     CHECK(r.text == "1|1 /opt/bin/claude");
     CHECK(request(path, "PROFILES", 3s).text == "permission required"); // once
+}
+
+TEST_CASE("control: a profile's logs need that profile's permission end to end", "[control]") {
+    std::vector<Permissions::Pending> asked;
+    std::mutex m;
+    Permissions perms([&](const Permissions::Pending& p) {
+        std::lock_guard lock(m);
+        asked.push_back(p);
+    });
+    apparmor::ProfileIndex index;
+    std::vector<audit::Event> events;
+    for (int i = 0; i < 120; ++i)
+        events.push_back(eventFromLine(
+            R"(type=AVC msg=audit(1.0:)" + std::to_string(i) +
+            R"(): apparmor="DENIED" operation="open" profile="/opt/bin/claude" name="/etc/)" +
+            std::string(400, 'z') + R"(" pid=1 comm="c")"));
+    events.push_back(eventFromLine(R"(type=AVC msg=audit(2.0:1): apparmor="DENIED" )"
+                                   R"(operation="open" profile="/usr/bin/other" pid=2 comm="o")"));
+    index.add(events);
+    Harness h(makeHandler(perms, index));
+    const std::string path = "@linuxauditmgr-test-" + std::to_string(::getpid());
+    const std::string claude = hexEncode("/opt/bin/claude");
+
+    // Unknown profiles are refused without asking anyone.
+    CHECK(request(path, "REQUEST LOGS " + hexEncode("/no/such"), 3s).text ==
+          "no messages for that profile in the loaded log");
+    CHECK(asked.empty());
+    CHECK(request(path, "LOGS " + claude, 3s).text == "permission required");
+
+    CHECK(request(path, "REQUEST LOGS " + claude, 3s).text == "pending");
+    std::uint64_t id = 0;
+    {
+        std::lock_guard lock(m);
+        REQUIRE(asked.size() == 1);
+        CHECK(asked[0].what == "logs:/opt/bin/claude");
+        id = asked[0].id;
+    }
+    perms.decide(id, Grant::Once);
+
+    // Page through all 120 entries.
+    std::vector<std::string> got;
+    std::size_t start = 0;
+    for (int pages = 0; pages < 50; ++pages) {
+        const ClientResult r =
+            request(path, "LOGS " + claude + " " + std::to_string(start), 3s);
+        REQUIRE(r.status == ClientResult::Status::Ok);
+        std::istringstream in(r.text);
+        std::size_t total = 0, next = 0;
+        in >> total >> next;
+        CHECK(total == 120);
+        std::string enc;
+        while (in >> enc)
+            got.push_back(*base64Decode(enc));
+        if (next >= total)
+            break;
+        CHECK(next > start);
+        start = next;
+    }
+    REQUIRE(got.size() == 120);
+    CHECK(got.front().starts_with("type=AVC msg=audit(1.0:0):"));
+    CHECK(got.back().starts_with("type=AVC msg=audit(1.0:119):"));
+    CHECK(start > 0); // it took more than one page
+    // Once: the read is over; neither a new read nor another profile works.
+    CHECK(request(path, "LOGS " + claude, 3s).text == "permission required");
+    CHECK(request(path, "LOGS " + hexEncode("/usr/bin/other"), 3s).text ==
+          "permission required");
 }

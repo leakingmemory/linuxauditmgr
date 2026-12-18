@@ -75,6 +75,28 @@ bool Permissions::use(const Peer& peer, std::string_view what) {
     return true;
 }
 
+bool Permissions::useForRead(const Peer& peer, std::string_view what, bool first) {
+    std::lock_guard lock(m_mutex);
+    auto it = m_entries.find(key(peer, what));
+    if (it == m_entries.end() || it->second.status != Status::Granted)
+        return false;
+    Entry& e = it->second;
+    if (e.grant == Grant::Session)
+        return true;
+    const auto now = std::chrono::steady_clock::now();
+    if (e.leaseUntil) {
+        // A read in progress: its later pages only, until the lease ends.
+        if (!first && now < *e.leaseUntil)
+            return true;
+        m_entries.erase(it);
+        return false;
+    }
+    if (!first)
+        return false; // a page without starting the read
+    e.leaseUntil = now + readLease;
+    return true;
+}
+
 std::size_t Permissions::pendingCount() const {
     std::lock_guard lock(m_mutex);
     std::size_t n = 0;

@@ -289,7 +289,16 @@ has no time limit, since an agent may ask while you are away; after a denial
 the same caller is told "denied" for 30 seconds before it can ask again.
 
 `profiles` lists the AppArmor profiles with DENIED or ALLOWED messages in the
-log loaded in the window, with message counts.
+log loaded in the window, with message counts. `logs <profile>` prints the raw
+audit records of one profile's messages (every record of each event, as in
+the log). It needs its own permission per profile (`request logs <profile>`),
+and only profiles with messages in the loaded log can be asked for, so a
+caller cannot put arbitrary text in the dialog. **Allow once** covers one
+complete read (paged, within 10 minutes).
+
+```sh
+linuxauditmgr-ctl request logs /opt/bin/claude --wait && linuxauditmgr-ctl logs /opt/bin/claude
+```
 
 Exit status: 0 OK, 1 error, 2 refused (or denied), 3 not running, 4 timeout,
 5 permission required, 6 request still pending. `--socket PATH` (or `$LINUXAUDITMGR_SOCKET`) picks another socket;

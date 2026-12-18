@@ -35,7 +35,7 @@ std::optional<std::string> read(const char (&src)[N]) {
 
 bool validCommand(std::uint32_t c) {
     return c >= static_cast<std::uint32_t>(Command::Ping) &&
-           c <= static_cast<std::uint32_t>(Command::Profiles);
+           c <= static_cast<std::uint32_t>(Command::Logs);
 }
 
 } // namespace
@@ -55,11 +55,17 @@ std::string sanitize(std::string_view s, std::size_t max) {
     return out;
 }
 
+static ParsedLine failed(std::string error) {
+    ParsedLine p;
+    p.error = std::move(error);
+    return p;
+}
+
 ParsedLine parseLine(std::string_view line) {
     if (!line.empty() && line.back() == '\r')
         line.remove_suffix(1);
     if (line.size() > kMaxLine)
-        return {std::nullopt, "line too long"};
+        return failed("line too long");
     // Words of letters and digits, upper-cased, separated by spaces.
     std::vector<std::string> words;
     std::string word;
@@ -67,7 +73,7 @@ ParsedLine parseLine(std::string_view line) {
         const bool alnum = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
                            (c >= '0' && c <= '9');
         if (!alnum && c != ' ')
-            return {std::nullopt, "invalid characters"};
+            return failed("invalid characters");
         if (c != ' ') {
             word.push_back(static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c));
         } else if (!word.empty()) {
@@ -78,9 +84,50 @@ ParsedLine parseLine(std::string_view line) {
     if (!word.empty())
         words.push_back(std::move(word));
     if (words.empty())
-        return {std::nullopt, "empty request"};
+        return failed("empty request");
 
-    // Every command is a fixed phrase; none takes free arguments.
+    // Commands with arguments: a hex-encoded profile name, and for LOGS an
+    // optional start index. The name must decode to printable ASCII.
+    const bool requestLogs = words.size() >= 2 && words[0] == "REQUEST" && words[1] == "LOGS";
+    const bool logs = words[0] == "LOGS";
+    if (requestLogs || logs) {
+        // REQUEST LOGS <hex>; LOGS <hex> [start]
+        const std::size_t at = requestLogs ? 2 : 1;
+        if (words.size() <= at)
+            return failed("LOGS needs the profile name, hex-encoded");
+        if (words.size() > 3)
+            return failed("unexpected arguments");
+        const std::string& hex = words[at];
+        if (hex.size() % 2 != 0 || hex.size() > 2 * kMaxArg)
+            return failed("the profile name must be hex, at most 255 bytes");
+        std::string name;
+        for (std::size_t i = 0; i < hex.size(); i += 2) {
+            auto nibble = [](char c) -> int {
+                if (c >= '0' && c <= '9')
+                    return c - '0';
+                if (c >= 'A' && c <= 'F')
+                    return c - 'A' + 10;
+                return -1;
+            };
+            const int hi = nibble(hex[i]), lo = nibble(hex[i + 1]);
+            if (hi < 0 || lo < 0)
+                return failed("the profile name must be hex, at most 255 bytes");
+            const char c = static_cast<char>(hi * 16 + lo);
+            if (!printable(c))
+                return failed("the profile name must be printable ASCII");
+            name.push_back(c);
+        }
+        ParsedLine out{requestLogs ? Command::RequestLogs : Command::Logs, {}, name, 0};
+        if (logs && words.size() == 3) {
+            const std::string& n = words[2];
+            if (n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos)
+                return failed("the start must be a number");
+            out.start = static_cast<std::uint32_t>(std::stoul(n));
+        }
+        return out;
+    }
+
+    // Every other command is a fixed phrase without arguments.
     struct Phrase {
         std::string_view text;
         Command command;
@@ -99,14 +146,14 @@ ParsedLine parseLine(std::string_view line) {
     }
     for (const auto& p : kPhrases)
         if (joined == p.text)
-            return {p.command, {}};
+            return {p.command, {}, {}, 0};
     for (const auto& p : kPhrases)
         if (joined.starts_with(std::string(p.text) + ' '))
-            return {std::nullopt, "unexpected arguments"};
+            return failed("unexpected arguments");
     if (words[0] == "REQUEST")
-        return {std::nullopt, words.size() == 1 ? "REQUEST needs what to request (PROFILES)"
-                                                : "unknown permission"};
-    return {std::nullopt, "unknown command"};
+        return failed(words.size() == 1 ? "REQUEST needs what to request (PROFILES)"
+                                                : "unknown permission");
+    return failed("unknown command");
 }
 
 RequestRecord encodeRequest(const Request& r) {
@@ -119,6 +166,8 @@ RequestRecord encodeRequest(const Request& r) {
     rec.gid = r.peer.gid;
     rec.pid = r.peer.pid;
     fill(rec.label, r.peer.label);
+    fill(rec.arg, r.arg);
+    rec.start = r.start;
     return rec;
 }
 
@@ -131,7 +180,8 @@ std::optional<Request> decodeRequest(const void* data, std::size_t len) {
         !validCommand(rec.command))
         return std::nullopt;
     auto label = read(rec.label);
-    if (!label)
+    auto arg = read(rec.arg);
+    if (!label || !arg)
         return std::nullopt;
     Request r;
     r.clientId = rec.clientId;
@@ -140,6 +190,8 @@ std::optional<Request> decodeRequest(const void* data, std::size_t len) {
     r.peer.gid = rec.gid;
     r.peer.pid = rec.pid;
     r.peer.label = std::move(*label);
+    r.arg = std::move(*arg);
+    r.start = rec.start;
     return r;
 }
 
@@ -164,6 +216,88 @@ std::optional<Response> decodeResponse(const void* data, std::size_t len) {
     if (!text)
         return std::nullopt;
     return Response{rec.clientId, rec.ok == 1, std::move(*text)};
+}
+
+std::string base64Encode(std::string_view data) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((data.size() + 2) / 3 * 4);
+    std::size_t i = 0;
+    for (; i + 2 < data.size(); i += 3) {
+        const std::uint32_t v = (std::uint8_t(data[i]) << 16) | (std::uint8_t(data[i + 1]) << 8) |
+                                std::uint8_t(data[i + 2]);
+        out += kAlphabet[v >> 18];
+        out += kAlphabet[(v >> 12) & 63];
+        out += kAlphabet[(v >> 6) & 63];
+        out += kAlphabet[v & 63];
+    }
+    if (i < data.size()) {
+        std::uint32_t v = std::uint8_t(data[i]) << 16;
+        if (i + 1 < data.size())
+            v |= std::uint8_t(data[i + 1]) << 8;
+        out += kAlphabet[v >> 18];
+        out += kAlphabet[(v >> 12) & 63];
+        out += i + 1 < data.size() ? kAlphabet[(v >> 6) & 63] : '=';
+        out += '=';
+    }
+    return out;
+}
+
+std::optional<std::string> base64Decode(std::string_view text) {
+    if (text.size() % 4 != 0)
+        return std::nullopt;
+    auto value = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z')
+            return c - 'A';
+        if (c >= 'a' && c <= 'z')
+            return c - 'a' + 26;
+        if (c >= '0' && c <= '9')
+            return c - '0' + 52;
+        if (c == '+')
+            return 62;
+        if (c == '/')
+            return 63;
+        return -1;
+    };
+    std::string out;
+    out.reserve(text.size() / 4 * 3);
+    for (std::size_t i = 0; i < text.size(); i += 4) {
+        const bool last = i + 4 == text.size();
+        const int pad = last ? (text[i + 3] == '=') + (text[i + 2] == '=') : 0;
+        if (pad == 1 && text[i + 2] == '=')
+            return std::nullopt;
+        std::uint32_t v = 0;
+        for (int k = 0; k < 4; ++k) {
+            const char c = text[i + k];
+            int d = 0;
+            if (c == '=' && k >= 4 - pad) {
+                d = 0;
+            } else {
+                d = value(c);
+                if (d < 0)
+                    return std::nullopt;
+            }
+            v = (v << 6) | static_cast<std::uint32_t>(d);
+        }
+        out += static_cast<char>(v >> 16);
+        if (pad < 2)
+            out += static_cast<char>((v >> 8) & 0xff);
+        if (pad < 1)
+            out += static_cast<char>(v & 0xff);
+    }
+    return out;
+}
+
+std::string hexEncode(std::string_view data) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(data.size() * 2);
+    for (char c : data) {
+        out += kDigits[std::uint8_t(c) >> 4];
+        out += kDigits[std::uint8_t(c) & 15];
+    }
+    return out;
 }
 
 std::string replyLine(bool ok, std::string_view text) {

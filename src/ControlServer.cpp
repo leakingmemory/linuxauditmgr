@@ -127,9 +127,37 @@ Response defaultHandler(const Request& r) {
     case Command::Whoami:
     case Command::RequestProfiles:
     case Command::Profiles:
+    case Command::RequestLogs:
+    case Command::Logs:
         break;
     }
     return {r.clientId, false, "unsupported command"};
+}
+
+std::string formatLogsPage(std::size_t total, std::size_t start,
+                           const std::vector<std::string>& entries) {
+    // "<total> <next> <entry> <entry> ...", each entry (one event's records,
+    // newline-separated) base64-encoded on its own; cut to fit one reply, but
+    // with at least one entry (truncated if huge) so a read always advances.
+    std::string out = std::to_string(total) + " ";
+    std::string list;
+    std::size_t taken = 0;
+    const std::size_t room = kTextSize - 1 - out.size() - 12; // 12: <next> and spaces
+    for (const auto& e : entries) {
+        const std::string enc = base64Encode(e);
+        if (list.size() + 1 + enc.size() > room) {
+            if (taken == 0) {
+                const std::string marker = "\n[entry truncated]";
+                const std::size_t keep = room / 4 * 3 - marker.size() - 3;
+                list = " " + base64Encode(e.substr(0, keep) + marker);
+                taken = 1;
+            }
+            break;
+        }
+        list += " " + enc;
+        ++taken;
+    }
+    return out + std::to_string(start + taken) + list;
 }
 
 std::string formatProfiles(const std::vector<std::pair<std::string, std::size_t>>& profiles) {
@@ -167,6 +195,33 @@ ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIn
             if (!perms.use(r.peer, "profiles"))
                 return {r.clientId, false, "permission required"};
             return {r.clientId, true, formatProfiles(index.snapshot())};
+        case Command::RequestLogs:
+            // Only profiles from the loaded log: the name ends up in the
+            // dialog, so callers must not choose arbitrary text.
+            if (!index.has(r.arg))
+                return {r.clientId, false, "no messages for that profile in the loaded log"};
+            switch (perms.request(r.peer, "logs:" + r.arg)) {
+            case Permissions::State::Granted:
+                return {r.clientId, true, "granted"};
+            case Permissions::State::Pending:
+                return {r.clientId, true, "pending"};
+            case Permissions::State::Denied:
+                return {r.clientId, false, "denied"};
+            case Permissions::State::TooMany:
+                return {r.clientId, false, "too many pending requests"};
+            }
+            break;
+        case Command::Logs: {
+            if (!index.has(r.arg))
+                return {r.clientId, false, "no messages for that profile in the loaded log"};
+            if (!perms.useForRead(r.peer, "logs:" + r.arg, r.start == 0))
+                return {r.clientId, false, "permission required"};
+            // Ask for more than a page holds; formatLogsPage cuts to fit.
+            auto page = index.entries(r.arg, r.start, 512);
+            if (!page)
+                return {r.clientId, false, "no messages for that profile in the loaded log"};
+            return {r.clientId, true, formatLogsPage(page->total, r.start, page->entries)};
+        }
         default:
             return defaultHandler(r);
         }

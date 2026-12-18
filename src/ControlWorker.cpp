@@ -278,7 +278,7 @@ int runWorker(int listenFd, int channelFd, const WorkerOptions& options) {
                         c.out += replyLine(true, whoami(c.peer));
                     } else {
                         const RequestRecord rec =
-                            encodeRequest(Request{id, *p.command, c.peer});
+                            encodeRequest(Request{id, *p.command, c.peer, p.arg, p.start});
                         if (::send(channelFd, &rec, sizeof rec, MSG_NOSIGNAL) != sizeof rec)
                             c.out += replyLine(false, "the service is unavailable");
                     }

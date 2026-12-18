@@ -61,6 +61,13 @@ public:
     // up). False when there is none.
     bool use(const Peer& peer, std::string_view what);
 
+    // Like use(), for a read that takes several requests (pages). The first
+    // request (`first`) uses a Once grant up but opens a lease of
+    // `readLease` in which the following pages may be read.
+    bool useForRead(const Peer& peer, std::string_view what, bool first);
+
+    static constexpr std::chrono::seconds readLease{600};
+
     std::size_t pendingCount() const;
 
 private:
@@ -70,6 +77,8 @@ private:
         std::uint64_t id = 0;
         Grant grant = Grant::Once;
         std::chrono::steady_clock::time_point deniedAt{};
+        // Once grant being read page by page: valid until then.
+        std::optional<std::chrono::steady_clock::time_point> leaseUntil;
     };
     static std::string key(const Peer& peer, std::string_view what);
 

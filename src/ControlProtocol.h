@@ -32,7 +32,16 @@ enum class Command : std::uint32_t {
     RequestProfiles = 3,
     // The AppArmor profiles with messages in the loaded log; needs permission.
     Profiles = 4,
+    // Ask for permission to read one profile's raw log messages
+    // ("REQUEST LOGS <hex profile>").
+    RequestLogs = 5,
+    // One page of a profile's raw log messages ("LOGS <hex profile> [start]");
+    // needs that profile's permission.
+    Logs = 6,
 };
+
+// Longest profile name a request may carry (bytes, before hex encoding).
+inline constexpr std::size_t kMaxArg = 255;
 
 // Does the privileged process handle this command?
 bool forwarded(Command c);
@@ -50,6 +59,11 @@ struct Peer {
 struct ParsedLine {
     std::optional<Command> command;
     std::string error; // set when command is empty
+    // REQUEST LOGS / LOGS: the profile name, decoded from hex: printable
+    // ASCII, 1 to kMaxArg bytes.
+    std::string arg;
+    // LOGS: the first entry to return.
+    std::uint32_t start = 0;
 };
 
 // Parse one client line (without the line ending).
@@ -58,13 +72,21 @@ ParsedLine parseLine(std::string_view line);
 // Keep printable ASCII only (other bytes become '?'), at most `max` bytes.
 std::string sanitize(std::string_view s, std::size_t max);
 
+// Standard base64 (with padding), for replies carrying raw log text.
+std::string base64Encode(std::string_view data);
+// Decoding; nullopt on anything that is not valid base64.
+std::optional<std::string> base64Decode(std::string_view text);
+
+// Hex for request arguments (lower case out; either case in).
+std::string hexEncode(std::string_view data);
+
 // --- Internal records -------------------------------------------------------
 
 inline constexpr std::uint32_t kRequestMagic = 0x4c414d51;  // "LAMQ"
 inline constexpr std::uint32_t kResponseMagic = 0x4c414d52; // "LAMR"
-inline constexpr std::uint32_t kVersion = 2;
+inline constexpr std::uint32_t kVersion = 3;
 inline constexpr std::size_t kLabelSize = 256;
-inline constexpr std::size_t kTextSize = 4096;
+inline constexpr std::size_t kTextSize = 32768;
 
 struct RequestRecord {
     std::uint32_t magic;
@@ -75,6 +97,8 @@ struct RequestRecord {
     std::uint32_t gid;
     std::int32_t pid;
     char label[kLabelSize]; // NUL-terminated, printable ASCII
+    char arg[kMaxArg + 1];  // NUL-terminated, printable ASCII
+    std::uint32_t start;
 };
 
 struct ResponseRecord {
@@ -89,6 +113,8 @@ struct Request {
     std::uint32_t clientId = 0;
     Command command = Command::Ping;
     Peer peer;
+    std::string arg;
+    std::uint32_t start = 0;
 };
 
 struct Response {

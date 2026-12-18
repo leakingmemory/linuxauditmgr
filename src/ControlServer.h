@@ -69,6 +69,15 @@ class Permissions;
 //                       | "ERR permission required"
 ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index);
 
+//   REQUEST LOGS <p> -> as REQUEST PROFILES, for profile <p>'s raw messages;
+//                       "ERR no messages for that profile ..." if the loaded
+//                       log has none (then nobody is asked)
+//   LOGS <p> [start] -> "OK <total> <next> <entry> ..." (each entry one
+//                       event's raw records, base64) | ERR
+// One LOGS page of entries from `start`, cut to fit a reply.
+std::string formatLogsPage(std::size_t total, std::size_t start,
+                           const std::vector<std::string>& entries);
+
 // The PROFILES reply text, cut to fit a reply.
 std::string formatProfiles(const std::vector<std::pair<std::string, std::size_t>>& profiles);
 
