@@ -265,6 +265,25 @@ retained and the GUI works as root (via Xwayland on a Wayland session). The
 `exec.path` annotation binds the action to the installed binary's absolute path,
 so `pkexec` must be given that same path.
 
+### Control socket and `linuxauditmgr-ctl`
+
+Running as root (not from a snap), linuxauditmgr listens on
+`/run/linuxauditmgr/control.sock`. Any local user may connect; a forked,
+unprivileged and sandboxed worker checks every request before it reaches the
+privileged process. `linuxauditmgr-ctl` (installed next to the GUI) sends one
+command and prints the reply:
+
+```sh
+linuxauditmgr-ctl ping          # is it running? prints its version
+linuxauditmgr-ctl whoami --json # your uid, gid, pid and AppArmor label as seen
+linuxauditmgr-ctl help all      # every command, option and exit status
+```
+
+Exit status: 0 OK, 1 error, 2 refused by the service, 3 not running,
+4 timeout. `--socket PATH` (or `$LINUXAUDITMGR_SOCKET`) picks another socket;
+`--json` prints one JSON object. The help is written so an agent can learn the
+tool from `--help` alone.
+
 ## Tests
 
 The non-GUI core (parser + tailer + AppArmor logic) is covered by a Catch2

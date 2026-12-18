@@ -15,6 +15,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "ControlClient.h"
 #include "ControlProtocol.h"
 #include "ControlServer.h"
 #include "ControlWorker.h"
@@ -184,6 +185,30 @@ TEST_CASE("control: the worker serves clients end to end", "[control]") {
     ::send(fd, "PI", 2, MSG_NOSIGNAL);
     CHECK(ask(fd, "NG\n").starts_with("OK pong"));
     ::close(fd);
+}
+
+TEST_CASE("control: the client library talks to the worker", "[control]") {
+    Harness h;
+    const std::string path = "@linuxauditmgr-test-" + std::to_string(::getpid());
+
+    const ClientResult pong = request(path, "PING", 3s);
+    CHECK(pong.status == ClientResult::Status::Ok);
+    CHECK(pong.text.starts_with("pong linuxauditmgr "));
+
+    const ClientResult me = request(path, "WHOAMI", 3s);
+    CHECK(me.status == ClientResult::Status::Ok);
+    CHECK(me.text.starts_with("uid=" + std::to_string(::getuid()) + " "));
+
+    const ClientResult no = request(path, "SHUTDOWN", 3s);
+    CHECK(no.status == ClientResult::Status::Refused);
+    CHECK(no.text == "unknown command");
+
+    CHECK(request(path, "PING\nWHOAMI", 3s).status == ClientResult::Status::Failed);
+}
+
+TEST_CASE("control: the client reports a missing service", "[control]") {
+    const ClientResult r = request("@linuxauditmgr-test-nobody-" + std::to_string(::getpid()), "PING", 1s);
+    CHECK(r.status == ClientResult::Status::NotRunning);
 }
 
 TEST_CASE("control: oversized and idle clients are disconnected", "[control]") {

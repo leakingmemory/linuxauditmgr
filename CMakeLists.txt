@@ -39,6 +39,7 @@ add_library(auditcore STATIC
     src/ControlProtocol.cpp
     src/ControlWorker.cpp
     src/ControlServer.cpp
+    src/ControlClient.cpp
 )
 target_include_directories(auditcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(auditcore PRIVATE
@@ -64,6 +65,13 @@ add_executable(linuxauditmgr
     src/AppArmorTab.cpp
 )
 target_link_libraries(linuxauditmgr PRIVATE auditcore ${wxWidgets_LIBRARIES})
+
+# Command-line client for the control socket (no wxWidgets).
+add_executable(linuxauditmgr-ctl src/ctl/main.cpp)
+target_link_libraries(linuxauditmgr-ctl PRIVATE auditcore)
+target_compile_options(linuxauditmgr-ctl PRIVATE ${warning_flags})
+target_compile_definitions(linuxauditmgr-ctl PRIVATE
+    LINUXAUDITMGR_VERSION="${PROJECT_VERSION}")
 target_compile_options(linuxauditmgr PRIVATE ${warning_flags})
 
 # Embed the SVG logo so the window/taskbar icon is available without an install
@@ -86,7 +94,7 @@ endif()
 # installs.
 include(GNUInstallDirs)
 
-install(TARGETS linuxauditmgr
+install(TARGETS linuxauditmgr linuxauditmgr-ctl
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
 # The desktop entry and the PolicyKit action embed the absolute path of the
