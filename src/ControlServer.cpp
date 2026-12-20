@@ -2,12 +2,15 @@
 #include "ControlPermissions.h"
 #include "ProfileIndex.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 
 #include <chrono>
 #include <csignal>
+#include <fstream>
+#include <sstream>
 #include <thread>
 
 #include <poll.h>
@@ -129,6 +132,8 @@ Response defaultHandler(const Request& r) {
     case Command::Profiles:
     case Command::RequestLogs:
     case Command::Logs:
+    case Command::RequestLoaded:
+    case Command::Loaded:
         break;
     }
     return {r.clientId, false, "unsupported command"};
@@ -176,21 +181,85 @@ std::string formatProfiles(const std::vector<std::pair<std::string, std::size_t>
     return out;
 }
 
-ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index) {
-    return [&perms, &index](const Request& r) -> Response {
+std::optional<std::string> readLoadedProfiles() {
+    std::ifstream in(kLoadedProfilesPath);
+    if (!in)
+        return std::nullopt;
+    std::ostringstream text;
+    text << in.rdbuf();
+    if (in.bad())
+        return std::nullopt;
+    return text.str();
+}
+
+std::vector<std::pair<std::string, std::string>> parseLoadedProfiles(const std::string& text) {
+    std::vector<std::pair<std::string, std::string>> out;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        // "<name> (<mode>)"; the name may contain spaces and parentheses, the
+        // mode does not.
+        if (line.size() < 4 || line.back() != ')')
+            continue;
+        const auto open = line.rfind(" (");
+        if (open == std::string::npos || open == 0)
+            continue;
+        out.emplace_back(line.substr(0, open), line.substr(open + 2, line.size() - open - 3));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::string formatLoadedPage(const std::vector<std::pair<std::string, std::string>>& profiles,
+                             std::size_t start) {
+    // "<total> <next>|<mode> <name>|..."; '|' separates entries, so neither
+    // part may contain one, and the mode no space either.
+    std::string list;
+    std::size_t next = std::min(start, profiles.size());
+    const std::size_t room = kTextSize - 1 - 24; // <total> <next>
+    for (; next < profiles.size(); ++next) {
+        std::string mode = sanitize(profiles[next].second, 32);
+        std::string name = sanitize(profiles[next].first, 255);
+        for (char& c : mode)
+            if (c == '|' || c == ' ')
+                c = '?';
+        for (char& c : name)
+            if (c == '|')
+                c = '?';
+        const std::string entry = "|" + mode + " " + name;
+        if (list.size() + entry.size() > room)
+            break;
+        list += entry;
+    }
+    return std::to_string(profiles.size()) + " " + std::to_string(next) + list;
+}
+
+namespace {
+
+Response requestState(const Request& r, Permissions::State state) {
+    switch (state) {
+    case Permissions::State::Granted:
+        return {r.clientId, true, "granted"};
+    case Permissions::State::Pending:
+        return {r.clientId, true, "pending"};
+    case Permissions::State::Denied:
+        return {r.clientId, false, "denied"};
+    case Permissions::State::TooMany:
+        return {r.clientId, false, "too many pending requests"};
+    }
+    return {r.clientId, false, "denied"};
+}
+
+} // namespace
+
+ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index,
+                                   LoadedSource loaded) {
+    if (!loaded)
+        loaded = readLoadedProfiles;
+    return [&perms, &index, loaded = std::move(loaded)](const Request& r) -> Response {
         switch (r.command) {
         case Command::RequestProfiles:
-            switch (perms.request(r.peer, "profiles")) {
-            case Permissions::State::Granted:
-                return {r.clientId, true, "granted"};
-            case Permissions::State::Pending:
-                return {r.clientId, true, "pending"};
-            case Permissions::State::Denied:
-                return {r.clientId, false, "denied"};
-            case Permissions::State::TooMany:
-                return {r.clientId, false, "too many pending requests"};
-            }
-            break;
+            return requestState(r, perms.request(r.peer, "profiles"));
         case Command::Profiles:
             if (!perms.use(r.peer, "profiles"))
                 return {r.clientId, false, "permission required"};
@@ -200,17 +269,7 @@ ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIn
             // dialog, so callers must not choose arbitrary text.
             if (!index.has(r.arg))
                 return {r.clientId, false, "no messages for that profile in the loaded log"};
-            switch (perms.request(r.peer, "logs:" + r.arg)) {
-            case Permissions::State::Granted:
-                return {r.clientId, true, "granted"};
-            case Permissions::State::Pending:
-                return {r.clientId, true, "pending"};
-            case Permissions::State::Denied:
-                return {r.clientId, false, "denied"};
-            case Permissions::State::TooMany:
-                return {r.clientId, false, "too many pending requests"};
-            }
-            break;
+            return requestState(r, perms.request(r.peer, "logs:" + r.arg));
         case Command::Logs: {
             if (!index.has(r.arg))
                 return {r.clientId, false, "no messages for that profile in the loaded log"};
@@ -222,10 +281,21 @@ ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIn
                 return {r.clientId, false, "no messages for that profile in the loaded log"};
             return {r.clientId, true, formatLogsPage(page->total, r.start, page->entries)};
         }
+        case Command::RequestLoaded:
+            return requestState(r, perms.request(r.peer, "loaded"));
+        case Command::Loaded: {
+            if (!perms.useForRead(r.peer, "loaded", r.start == 0))
+                return {r.clientId, false, "permission required"};
+            const auto text = loaded();
+            if (!text)
+                return {r.clientId, false,
+                        "cannot read the loaded profiles (is AppArmor enabled, and "
+                        "linuxauditmgr running as root?)"};
+            return {r.clientId, true, formatLoadedPage(parseLoadedProfiles(*text), r.start)};
+        }
         default:
             return defaultHandler(r);
         }
-        return {r.clientId, false, "unsupported command"};
     };
 }
 

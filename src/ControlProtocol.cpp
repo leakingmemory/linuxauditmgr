@@ -35,7 +35,7 @@ std::optional<std::string> read(const char (&src)[N]) {
 
 bool validCommand(std::uint32_t c) {
     return c >= static_cast<std::uint32_t>(Command::Ping) &&
-           c <= static_cast<std::uint32_t>(Command::Logs);
+           c <= static_cast<std::uint32_t>(Command::Loaded);
 }
 
 } // namespace
@@ -127,6 +127,16 @@ ParsedLine parseLine(std::string_view line) {
         return out;
     }
 
+    // LOADED [start]
+    if (words[0] == "LOADED" && words.size() > 1) {
+        if (words.size() > 2)
+            return failed("unexpected arguments");
+        const std::string& n = words[1];
+        if (n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos)
+            return failed("the start must be a number");
+        return {Command::Loaded, {}, {}, static_cast<std::uint32_t>(std::stoul(n))};
+    }
+
     // Every other command is a fixed phrase without arguments.
     struct Phrase {
         std::string_view text;
@@ -137,6 +147,8 @@ ParsedLine parseLine(std::string_view line) {
         {"WHOAMI", Command::Whoami},
         {"PROFILES", Command::Profiles},
         {"REQUEST PROFILES", Command::RequestProfiles},
+        {"LOADED", Command::Loaded},
+        {"REQUEST LOADED", Command::RequestLoaded},
     };
     std::string joined;
     for (const auto& w : words) {
@@ -151,7 +163,7 @@ ParsedLine parseLine(std::string_view line) {
         if (joined.starts_with(std::string(p.text) + ' '))
             return failed("unexpected arguments");
     if (words[0] == "REQUEST")
-        return failed(words.size() == 1 ? "REQUEST needs what to request (PROFILES)"
+        return failed(words.size() == 1 ? "REQUEST needs what to request (PROFILES, LOGS, LOADED)"
                                                 : "unknown permission");
     return failed("unknown command");
 }

@@ -38,6 +38,11 @@ enum class Command : std::uint32_t {
     // One page of a profile's raw log messages ("LOGS <hex profile> [start]");
     // needs that profile's permission.
     Logs = 6,
+    // Ask for permission to list the profiles loaded in the kernel
+    // ("REQUEST LOADED").
+    RequestLoaded = 7,
+    // One page of the loaded profiles ("LOADED [start]"); needs permission.
+    Loaded = 8,
 };
 
 // Longest profile name a request may carry (bytes, before hex encoding).
@@ -62,7 +67,7 @@ struct ParsedLine {
     // REQUEST LOGS / LOGS: the profile name, decoded from hex: printable
     // ASCII, 1 to kMaxArg bytes.
     std::string arg;
-    // LOGS: the first entry to return.
+    // LOGS / LOADED: the first entry to return.
     std::uint32_t start = 0;
 };
 

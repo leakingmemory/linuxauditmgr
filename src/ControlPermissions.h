@@ -36,7 +36,7 @@ public:
     struct Pending {
         std::uint64_t id = 0;
         Peer peer;
-        std::string what; // e.g. "profiles"
+        std::string what; // "profiles", "loaded" or "logs:<profile>"
     };
     using Notify = std::function<void(const Pending&)>;
 

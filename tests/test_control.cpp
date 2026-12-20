@@ -1,11 +1,13 @@
 #include <catch2/catch_all.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <sstream>
 #include <string>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -45,7 +47,7 @@ TEST_CASE("control: request lines are parsed strictly", "[control]") {
     CHECK(parseLine("request  profiles").command == Command::RequestProfiles);
     CHECK(parseLine("REQUEST PROFILES now").error == "unexpected arguments");
     CHECK(parseLine("PROFILES all").error == "unexpected arguments");
-    CHECK(parseLine("REQUEST").error == "REQUEST needs what to request (PROFILES)");
+    CHECK(parseLine("REQUEST").error == "REQUEST needs what to request (PROFILES, LOGS, LOADED)");
     CHECK(parseLine("REQUEST ROOT").error == "unknown permission");
     // Arguments: a hex profile name (decoded, printable only) and a start.
     const std::string claude = hexEncode("/opt/bin/claude");
@@ -65,6 +67,16 @@ TEST_CASE("control: request lines are parsed strictly", "[control]") {
     CHECK(parseLine("LOGS " + std::string(512, 'a')).error ==
           "the profile name must be hex, at most 255 bytes");
     CHECK(parseLine("LOGS " + claude + " x1").error == "the start must be a number");
+    // LOADED [start]
+    CHECK(parseLine("request loaded").command == Command::RequestLoaded);
+    CHECK(parseLine("REQUEST LOADED now").error == "unexpected arguments");
+    CHECK(parseLine("LOADED").command == Command::Loaded);
+    CHECK(parseLine("LOADED").start == 0);
+    p = parseLine("loaded 17");
+    CHECK(p.command == Command::Loaded);
+    CHECK(p.start == 17);
+    CHECK(parseLine("LOADED x").error == "the start must be a number");
+    CHECK(parseLine("LOADED 1 2").error == "unexpected arguments");
     CHECK(parseLine(std::string(kMaxLine + 1, 'A')).error == "line too long");
 }
 
@@ -597,4 +609,86 @@ TEST_CASE("control: a profile's logs need that profile's permission end to end",
     CHECK(request(path, "LOGS " + claude, 3s).text == "permission required");
     CHECK(request(path, "LOGS " + hexEncode("/usr/bin/other"), 3s).text ==
           "permission required");
+}
+
+TEST_CASE("control: the kernel's loaded profiles are parsed and paged", "[control]") {
+    const std::string text = "/usr/bin/zed (complain)\n"
+                             "/opt/bin/claude (enforce)\n"
+                             "snap.app.with space (x) (enforce)\n"
+                             "garbage line\n"
+                             " (enforce)\n"
+                             "a|b (kill)\n";
+    const auto loaded = parseLoadedProfiles(text);
+    REQUIRE(loaded.size() == 4);
+    CHECK(loaded[0] == std::pair<std::string, std::string>{"/opt/bin/claude", "enforce"});
+    CHECK(loaded[1] == std::pair<std::string, std::string>{"/usr/bin/zed", "complain"});
+    CHECK(loaded[2] == std::pair<std::string, std::string>{"a|b", "kill"});
+    CHECK(loaded[3] == std::pair<std::string, std::string>{"snap.app.with space (x)", "enforce"});
+    CHECK(formatLoadedPage(loaded, 0) == "4 4|enforce /opt/bin/claude|complain /usr/bin/zed"
+                                         "|kill a?b|enforce snap.app.with space (x)");
+    CHECK(formatLoadedPage(loaded, 3) == "4 4|enforce snap.app.with space (x)");
+    CHECK(formatLoadedPage(loaded, 9) == "4 4");
+    CHECK(formatLoadedPage({}, 0) == "0 0");
+
+    // A long list is cut into pages that together hold every profile.
+    std::vector<std::pair<std::string, std::string>> many;
+    for (int i = 0; i < 1000; ++i)
+        many.emplace_back("/usr/lib/" + std::string(100, 'p') + std::to_string(i), "enforce");
+    std::size_t start = 0, seen = 0;
+    for (int pages = 0; pages < 20 && start < many.size(); ++pages) {
+        const std::string page = formatLoadedPage(many, start);
+        CHECK(page.size() < kTextSize);
+        std::istringstream in(page);
+        std::size_t total = 0, next = 0;
+        in >> total >> next;
+        CHECK(total == 1000);
+        CHECK(next > start);
+        seen += static_cast<std::size_t>(std::count(page.begin(), page.end(), '|'));
+        start = next;
+    }
+    CHECK(start == 1000);
+    CHECK(seen == 1000);
+}
+
+TEST_CASE("control: loaded profiles need the user's permission end to end", "[control]") {
+    std::vector<Permissions::Pending> asked;
+    std::mutex m;
+    Permissions perms([&](const Permissions::Pending& p) {
+        std::lock_guard lock(m);
+        asked.push_back(p);
+    });
+    apparmor::ProfileIndex index;
+    std::optional<std::string> kernel = "/usr/bin/b (complain)\n/opt/bin/claude (enforce)\n";
+    Harness h(makeHandler(perms, index, [&] { return kernel; }));
+    const std::string path = "@linuxauditmgr-test-" + std::to_string(::getpid());
+
+    CHECK(request(path, "LOADED", 3s).text == "permission required");
+    CHECK(request(path, "REQUEST LOADED", 3s).text == "pending");
+    std::uint64_t id = 0;
+    {
+        std::lock_guard lock(m);
+        REQUIRE(asked.size() == 1);
+        CHECK(asked[0].what == "loaded");
+        id = asked[0].id;
+    }
+    perms.decide(id, Grant::Once);
+    CHECK(request(path, "REQUEST LOADED", 3s).text == "granted");
+    const ClientResult r = request(path, "LOADED", 3s);
+    CHECK(r.status == ClientResult::Status::Ok);
+    CHECK(r.text == "2 2|enforce /opt/bin/claude|complain /usr/bin/b");
+    CHECK(request(path, "LOADED 1", 3s).text == "2 2|complain /usr/bin/b"); // same read
+    CHECK(request(path, "LOADED", 3s).text == "permission required");      // once
+
+    // Session grant; the kernel list cannot be read.
+    CHECK(request(path, "REQUEST LOADED", 3s).text == "pending");
+    {
+        std::lock_guard lock(m);
+        REQUIRE(asked.size() == 2);
+        id = asked[1].id;
+    }
+    perms.decide(id, Grant::Session);
+    kernel.reset();
+    const ClientResult failed = request(path, "LOADED", 3s);
+    CHECK(failed.status == ClientResult::Status::Refused);
+    CHECK(failed.text.starts_with("cannot read the loaded profiles"));
 }

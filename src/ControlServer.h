@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -67,7 +68,31 @@ class Permissions;
 //   PROFILES         -> "OK <total>|<messages> <profile>|..." (most messages
 //                       first; fewer entries than <total> when cut to fit)
 //                       | "ERR permission required"
-ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index);
+//   REQUEST LOADED   -> as REQUEST PROFILES, for the profiles loaded in the
+//                       kernel
+//   LOADED [start]   -> "OK <total> <next>|<mode> <profile>|..." (sorted by
+//                       name; one page from `start`) | ERR
+//
+// `loaded` reads the kernel's list of loaded profiles (the text of
+// kLoadedProfilesPath); nullopt when it cannot be read.
+using LoadedSource = std::function<std::optional<std::string>()>;
+ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index,
+                                   LoadedSource loaded = {});
+
+// The kernel's list of loaded AppArmor profiles, one "<name> (<mode>)" per
+// line. Only root can read it.
+inline constexpr const char* kLoadedProfilesPath = "/sys/kernel/security/apparmor/profiles";
+
+// Read kLoadedProfilesPath; nullopt if that fails.
+std::optional<std::string> readLoadedProfiles();
+
+// Parse that text into (name, mode) pairs, sorted by name. Lines that are not
+// "<name> (<mode>)" are skipped.
+std::vector<std::pair<std::string, std::string>> parseLoadedProfiles(const std::string& text);
+
+// One LOADED page of `profiles` from `start`, cut to fit a reply.
+std::string formatLoadedPage(const std::vector<std::pair<std::string, std::string>>& profiles,
+                             std::size_t start);
 
 //   REQUEST LOGS <p> -> as REQUEST PROFILES, for profile <p>'s raw messages;
 //                       "ERR no messages for that profile ..." if the loaded

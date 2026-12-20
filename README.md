@@ -300,6 +300,15 @@ complete read (paged, within 10 minutes).
 linuxauditmgr-ctl request logs /opt/bin/claude --wait && linuxauditmgr-ctl logs /opt/bin/claude
 ```
 
+`loaded` lists every AppArmor profile loaded in the kernel with its mode
+(enforce, complain, ...), from `/sys/kernel/security/apparmor/profiles`,
+which only root can read. It needs its own permission (`request loaded`) and
+does not depend on the log loaded in the window.
+
+```sh
+linuxauditmgr-ctl request loaded --wait && linuxauditmgr-ctl loaded
+```
+
 Exit status: 0 OK, 1 error, 2 refused (or denied), 3 not running, 4 timeout,
 5 permission required, 6 request still pending. `--socket PATH` (or `$LINUXAUDITMGR_SOCKET`) picks another socket;
 `--json` prints one JSON object. The help is written so an agent can learn the
