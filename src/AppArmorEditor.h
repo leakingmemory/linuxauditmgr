@@ -109,6 +109,27 @@ EditResult reverseDenyRule(const std::string& file,
                            const std::string& profileName,
                            const std::string& denyRuleRaw);
 
+// Check a rule a person edited to replace another (replaceRuleInProfile): one
+// line that, tidied as normalizeRule does, parses as exactly one rule with
+// nothing after it, and no brace that would open or close a block. Returns
+// why it is refused, or nullopt.
+std::optional<std::string> checkEditedRule(const std::string& rule);
+
+// Replace a rule in place, crash-safely: find the first rule in the named
+// profile whose text matches `oldRuleRaw` (Rule::raw, e.g. the matched rule of
+// a denial) and rewrite its text with `newRule` (tidied as normalizeRule
+// does); the rest of the file stays byte-identical. Refused, leaving the file
+// untouched, when `newRule` fails checkEditedRule, when no rule of the
+// profile has that text any more (the file was changed since it was parsed),
+// or when the profile already has `newRule` as another rule. When `newRule`
+// is the same rule (same qualifiers, same text up to whitespace), nothing is
+// written: ok and `unchanged`. The file is re-parsed to validate the result
+// before replacing.
+EditResult replaceRuleInProfile(const std::string& file,
+                                const std::string& profileName,
+                                const std::string& oldRuleRaw,
+                                const std::string& newRule);
+
 // Crash-safely replace a file's contents: write to a temp file in the same
 // directory, fsync, verify the bytes, preserve permissions, then atomically
 // rename over the original. Returns false (with `error` set) on failure,

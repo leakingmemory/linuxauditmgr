@@ -432,16 +432,17 @@ std::string ruleBody(const std::string& text) {
     return body;
 }
 
-// Is `rule` already in the profile: same qualifiers (in any order) and the
-// same text up to whitespace?
+// The same rule: same qualifiers (in any order) and the same text up to
+// whitespace.
+bool sameRule(const Rule& a, const Rule& b) {
+    return a.kind == b.kind && a.decision == b.decision && a.audit == b.audit &&
+           a.owner == b.owner && ruleBody(a.raw) == ruleBody(b.raw);
+}
+
+// Is `rule` already in the profile?
 bool profileHasRule(const Profile& prof, const Rule& rule) {
-    const std::string body = ruleBody(rule.raw);
-    for (const Rule& e : prof.rules)
-        if (e.kind == rule.kind && e.decision == rule.decision &&
-            e.audit == rule.audit && e.owner == rule.owner &&
-            ruleBody(e.raw) == body)
-            return true;
-    return false;
+    return std::any_of(prof.rules.begin(), prof.rules.end(),
+                       [&](const Rule& e) { return sameRule(e, rule); });
 }
 
 // Insert `rule` into the named profile in `original` (the text of `file`),
@@ -729,6 +730,28 @@ std::optional<std::string> checkGrouping(std::string_view line) {
     return std::nullopt;
 }
 
+// Parse `text` - trimmed, ending in its comma - as it would be parsed inside a
+// profile: the rule, or nullopt with `error` set when it is not exactly one
+// rule with nothing after it.
+std::optional<Rule> parseExactlyOneRule(const std::string& text,
+                                        std::string& error) {
+    const auto parsed = parseText("profile __aa_tmp__ {\n" + text + "\n}\n");
+    if (parsed.size() != 1 || !parsed.front().children.empty() ||
+        !parsed.front().includeLines.empty() ||
+        parsed.front().rules.size() != 1) {
+        error = "must be exactly one rule";
+        return std::nullopt;
+    }
+    const Rule& r = parsed.front().rules.front();
+    if (text.empty() || text.back() != ',' ||
+        r.raw != trimSpaces(std::string_view(text).substr(0, text.size() - 1))) {
+        error = "must be exactly one rule, with nothing after it (a second "
+                "rule or a comment?)";
+        return std::nullopt;
+    }
+    return r;
+}
+
 } // namespace
 
 std::optional<std::string> checkSuggestedRule(const std::string& rule) {
@@ -781,23 +804,18 @@ std::optional<std::string> checkSuggestedRule(const std::string& rule) {
                            "follow it, not even a comment)");
 
     // Exactly one rule, as it would be parsed inside the profile.
-    const auto parsed = parseText("profile __suggested__ {\n" + text + "\n}\n");
-    if (parsed.size() != 1 || !parsed.front().children.empty() ||
-        !parsed.front().includeLines.empty() ||
-        parsed.front().rules.size() != 1)
-        return std::string("must be exactly one rule");
-    const Rule& r = parsed.front().rules.front();
-    if (r.raw != trimSpaces(std::string_view(text).substr(0, text.size() - 1)))
-        return std::string("must be exactly one rule, with nothing after it "
-                           "(a second rule or a comment?)");
+    std::string error;
+    const auto r = parseExactlyOneRule(text, error);
+    if (!r)
+        return error;
 
-    switch (r.kind) {
+    switch (r->kind) {
     case RuleKind::File:
         // A path rule needs permissions (the "file" keyword form need not).
         if (head != "file") {
             static constexpr std::string_view kPerms = "rwalkmxiuUpPcC";
-            if (r.perms.empty() ||
-                r.perms.find_first_not_of(kPerms) != std::string::npos)
+            if (r->perms.empty() ||
+                r->perms.find_first_not_of(kPerms) != std::string::npos)
                 return std::string("a file rule needs its permissions after "
                                    "the path, e.g. /etc/foo r, or "
                                    "/usr/bin/foo mrix,");
@@ -886,12 +904,102 @@ std::string stripDenyQualifier(const std::string& ruleText) {
     return ruleText;
 }
 
-std::size_t countDeny(const Profile& p) {
-    std::size_t n = 0;
-    for (const auto& r : p.rules)
-        if (r.decision == Decision::Deny)
-            ++n;
-    return n;
+// A rule of a profile as the file holds it now, filled in place by
+// findRuleInFile. It points into its own `profiles`, so it is not copied.
+struct RuleInFile {
+    std::string original;          // the file's text
+    std::vector<Profile> profiles; // parsed from it
+    const Profile* profile = nullptr;
+    const Rule* rule = nullptr;    // one of profile->rules
+
+    RuleInFile() = default;
+    RuleInFile(const RuleInFile&) = delete;
+    RuleInFile& operator=(const RuleInFile&) = delete;
+
+    // The rule's source text, without its terminating comma.
+    std::string source() const {
+        return original.substr(rule->startOffset,
+                               rule->endOffset - rule->startOffset);
+    }
+};
+
+// Read `file` and find in profile `profileName` the first rule whose text
+// (Rule::raw) is `raw`. False with `error` set when the file cannot be read,
+// the profile is not in it, or no rule of it has that text any more (the file
+// was changed since it was parsed). `what` names the rule in the messages.
+bool findRuleInFile(const std::string& file, const std::string& profileName,
+                    const std::string& raw, const std::string& what,
+                    RuleInFile& out, std::string& error) {
+    bool ok = false;
+    out.original = readFile(file, ok);
+    if (!ok) {
+        error = "Cannot read " + file;
+        return false;
+    }
+    out.profiles = parseText(out.original, file);
+    out.profile = findProfile(out.profiles, profileName);
+    if (!out.profile) {
+        error = "Profile '" + profileName + "' not found in " + file;
+        return false;
+    }
+    for (const Rule& r : out.profile->rules)
+        if (r.raw == raw) {
+            out.rule = &r;
+            break;
+        }
+    if (!out.rule) {
+        error = "The " + what + " is no longer in the profile as it was (the "
+                "file was changed since it was loaded; refresh and try "
+                "again); nothing was written.\n    " + raw + "\nFile: " + file;
+        return false;
+    }
+    if (out.rule->endOffset <= out.rule->startOffset ||
+        out.rule->endOffset > out.profile->bodyEndOffset ||
+        out.profile->bodyEndOffset >= out.original.size()) {
+        error = "Could not locate the " + what + "'s text in the file";
+        return false;
+    }
+    return true;
+}
+
+// `found.original` with the found rule's source text replaced by `text` (no
+// terminating comma: the file's stays), the rest byte-identical. Checked
+// before it is returned: the result parses with `text` as exactly one rule in
+// that rule's place and the profile's other rules and end unchanged. The new
+// contents, or nullopt with `error` set. `placed`, if given, gets the new
+// rule as parsed there.
+std::optional<std::string> spliceRule(const RuleInFile& found,
+                                      const std::string& text,
+                                      const std::string& file,
+                                      const std::string& profileName,
+                                      std::string& error,
+                                      Rule* placed = nullptr) {
+    const Profile& prof = *found.profile;
+    const Rule& old = *found.rule;
+    const std::size_t start = old.startOffset;
+    const std::string content = found.original.substr(0, start) + text +
+                                found.original.substr(old.endOffset);
+
+    const auto index = static_cast<std::size_t>(&old - prof.rules.data());
+    const std::size_t bodyEnd =
+        prof.bodyEndOffset - (old.endOffset - start) + text.size();
+    const auto reparsed = parseText(content, file);
+    const Profile* after = findProfile(reparsed, profileName);
+    bool same = reparsed.size() == found.profiles.size() && after &&
+                after->rules.size() == prof.rules.size() &&
+                after->bodyEndOffset == bodyEnd;
+    for (std::size_t i = 0; same && i < prof.rules.size(); ++i)
+        same = i == index ? after->rules[i].startOffset == start &&
+                                after->rules[i].endOffset == start + text.size()
+                          : after->rules[i].raw == prof.rules[i].raw;
+    if (!same) {
+        error = "Internal check failed: the edited profile did not parse as "
+                "expected; file left unchanged";
+        return std::nullopt;
+    }
+    if (placed)
+        *placed = after->rules[index];
+    return content;
 }
 } // namespace
 
@@ -901,69 +1009,106 @@ EditResult reverseDenyRule(const std::string& file,
     EditResult res;
     res.rule = denyRuleRaw;
 
-    bool ok = false;
-    const std::string original = readFile(file, ok);
-    if (!ok) {
-        res.message = "Cannot read " + file;
+    RuleInFile found;
+    if (!findRuleInFile(file, profileName, denyRuleRaw, "deny rule", found,
+                        res.message))
         return res;
-    }
 
-    auto profiles = parseText(original, file);
-    const Profile* prof = findProfile(profiles, profileName);
-    if (!prof) {
-        res.message = "Profile '" + profileName + "' not found in " + file;
-        return res;
-    }
-
-    const Rule* deny = nullptr;
-    for (const auto& r : prof->rules)
-        if (r.decision == Decision::Deny && r.raw == denyRuleRaw) {
-            deny = &r;
-            break;
-        }
-    if (!deny) {
-        res.message = "The deny rule was not found in the profile (it may have "
-                      "already been changed):\n    " + denyRuleRaw;
-        return res;
-    }
-    if (deny->endOffset <= deny->startOffset ||
-        deny->endOffset > original.size()) {
-        res.message = "Could not locate the deny rule's text in the file";
-        return res;
-    }
-
-    const std::string ruleText =
-        original.substr(deny->startOffset, deny->endOffset - deny->startOffset);
+    const std::string ruleText = found.source();
     const std::string reversed = stripDenyQualifier(ruleText);
-    if (reversed == ruleText) {
+    if (found.rule->decision != Decision::Deny || reversed == ruleText) {
         res.message = "Rule does not start with a 'deny' qualifier; nothing to "
                       "reverse";
         return res;
     }
     res.rule = reversed;
 
-    const std::string content = original.substr(0, deny->startOffset) +
-                                reversed +
-                                original.substr(deny->endOffset);
-
-    // Validate: still parses, same rule count, one fewer deny.
-    const std::size_t oldRules = prof->rules.size();
-    const std::size_t oldDeny = countDeny(*prof);
-    auto reparsed = parseText(content, file);
-    const Profile* after = findProfile(reparsed, profileName);
-    if (!after || after->rules.size() != oldRules ||
-        countDeny(*after) != oldDeny - 1) {
+    // Validate: still parses, the same rules, this one now an allow.
+    Rule placed;
+    const auto content =
+        spliceRule(found, reversed, file, profileName, res.message, &placed);
+    if (!content)
+        return res;
+    if (placed.decision != Decision::Allow) {
         res.message = "Internal check failed: reversed profile did not parse as "
                       "expected; file left unchanged";
         return res;
     }
 
-    if (!atomicReplace(file, content, res.message))
+    if (!atomicReplace(file, *content, res.message))
         return res;
 
     res.ok = true;
     res.message = "Reversed deny rule in " + file +
                   ":\n    " + ruleText + "\n  ->\n    " + reversed;
+    return res;
+}
+
+std::optional<std::string> checkEditedRule(const std::string& rule) {
+    for (char c : rule)
+        if (static_cast<unsigned char>(c) < 0x20 && c != '\t')
+            return std::string("a rule must be on one line (no line breaks or "
+                               "control characters)");
+    const std::string text = normalizeRule(rule);
+    if (text.empty())
+        return std::string("the rule is empty");
+    if (auto e = checkGrouping(text))
+        return e;
+    std::string error;
+    if (!parseExactlyOneRule(text, error))
+        return error;
+    return std::nullopt;
+}
+
+EditResult replaceRuleInProfile(const std::string& file,
+                                const std::string& profileName,
+                                const std::string& oldRuleRaw,
+                                const std::string& newRule) {
+    EditResult res;
+    const std::string rule = normalizeRule(newRule);
+    res.rule = rule;
+    if (const auto e = checkEditedRule(newRule)) {
+        res.message = "The new rule cannot be written: " + *e +
+                      "; nothing was written.\n    " + newRule;
+        return res;
+    }
+
+    RuleInFile found;
+    if (!findRuleInFile(file, profileName, oldRuleRaw, "rule", found,
+                        res.message))
+        return res;
+    const auto wanted = parseExactlyOneRule(rule, res.message);
+    if (!wanted)
+        return res;
+
+    if (sameRule(*found.rule, *wanted)) {
+        res.ok = true;
+        res.unchanged = true;
+        res.message = "The rule is unchanged; nothing was written.\n    " +
+                      rule + "\nFile: " + file;
+        return res;
+    }
+    // Turning it into a rule the profile already has would only duplicate it.
+    for (const Rule& e : found.profile->rules)
+        if (&e != found.rule && sameRule(e, *wanted)) {
+            res.message = "The profile already has this rule (line " +
+                          std::to_string(e.line) +
+                          "); nothing was written.\n    " + rule +
+                          "\nFile: " + file;
+            return res;
+        }
+
+    const std::string oldText = found.source();
+    const auto content = spliceRule(found, rule.substr(0, rule.size() - 1),
+                                    file, profileName, res.message);
+    if (!content)
+        return res;
+    if (!atomicReplace(file, *content, res.message))
+        return res;
+
+    res.ok = true;
+    res.message = "Replaced a rule in " + file + ":\n    " + oldText +
+                  ",\n  ->\n    " + rule;
     return res;
 }
 

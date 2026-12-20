@@ -1,9 +1,10 @@
 #pragma once
 
 // Pieces the GUI's profile edits share: the Denials/Allows views (Allow,
-// Deny, Reverse) and the rule-suggestion dialog.
+// Deny, Reverse, Edit rule) and the rule-suggestion dialog.
 
 #include <string>
+#include <string_view>
 
 #include <wx/wx.h>
 
@@ -12,6 +13,10 @@
 // A heads-up for confirmation prompts when `dir` is not the live kernel
 // policy directory (/etc/apparmor.d). Empty when it is live.
 wxString nonLiveDirWarning(const std::string& dir);
+
+// True if one of the qualifiers in front of `rule` ("audit deny owner ...")
+// is `which`.
+bool ruleHasQualifier(const std::string& rule, std::string_view which);
 
 // The "Reapply profile (apparmor_parser -r)" checkbox: checked and enabled
 // when running as root (apparmor_parser needs it), disabled otherwise.
@@ -30,9 +35,10 @@ struct EditOutcome {
 EditOutcome reapplyAfterEdit(const apparmor::EditResult& r, const wxString& file,
                              bool reapply, bool morePermissive);
 
-// Confirmation dialog for adding a rule: an editable rule field plus, for file
-// rules, an "Owner only" checkbox that flips the `owner` qualifier in place so
-// the user can choose between matching only their own files and any user's.
+// Confirmation dialog for adding or editing a rule: an editable rule field
+// plus, for file rules, an "Owner only" checkbox that flips the `owner`
+// qualifier in place so the user can choose between matching only their own
+// files and any user's.
 class RuleEditDialog : public wxDialog {
 public:
     RuleEditDialog(wxWindow* parent, const wxString& prompt, const wxString& rule,

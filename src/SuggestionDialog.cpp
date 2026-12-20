@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <filesystem>
-#include <sstream>
 
 #include <wx/checklst.h>
 #include <wx/msgdlg.h>
@@ -13,19 +12,6 @@
 #include "ProfileEditUi.h"
 
 namespace {
-
-// The qualifiers in front of a rule ("audit deny owner ...").
-bool hasQualifier(const std::string& rule, std::string_view which) {
-    std::istringstream words(rule);
-    std::string w;
-    while (words >> w) {
-        if (w == which)
-            return true;
-        if (w != "audit" && w != "deny" && w != "allow" && w != "owner")
-            return false;
-    }
-    return false;
-}
 
 // Caller-supplied text shown literally ('&' is not a mnemonic).
 wxStaticText* literalText(wxWindow* parent, const wxString& text) {
@@ -161,7 +147,7 @@ void SuggestionDialog::onEdit(wxCommandEvent&) {
     // so the user's text is not lost to a typo.
     for (;;) {
         RuleEditDialog dlg(this, prompt, wxString::FromUTF8(text),
-                           apparmor::ruleSupportsOwner(text), hasQualifier(text, "owner"),
+                           apparmor::ruleSupportsOwner(text), ruleHasQualifier(text, "owner"),
                            "Edit suggested rule");
         if (dlg.ShowModal() != wxID_OK)
             return;
@@ -202,7 +188,7 @@ void SuggestionDialog::onAdd(wxCommandEvent&) {
             return;
         }
         chosen.push_back(m_rules[i]);
-        grants = grants || !hasQualifier(m_rules[i], "deny");
+        grants = grants || !ruleHasQualifier(m_rules[i], "deny");
     }
     if (chosen.empty())
         return;

@@ -1,5 +1,7 @@
 #include "ProfileEditUi.h"
 
+#include <sstream>
+
 wxString nonLiveDirWarning(const std::string& dir) {
     if (apparmor::isLivePolicyDir(dir))
         return {};
@@ -7,6 +9,18 @@ wxString nonLiveDirWarning(const std::string& dir) {
            " is not the live policy directory (/etc/apparmor.d). This edit will "
            "NOT affect the running kernel until the file is copied there and "
            "reloaded.\n\n";
+}
+
+bool ruleHasQualifier(const std::string& rule, std::string_view which) {
+    std::istringstream words(rule);
+    std::string w;
+    while (words >> w) {
+        if (w == which)
+            return true;
+        if (w != "audit" && w != "deny" && w != "allow" && w != "owner")
+            return false;
+    }
+    return false;
 }
 
 wxCheckBox* makeReapplyCheckBox(wxWindow* parent) {

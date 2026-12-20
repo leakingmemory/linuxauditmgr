@@ -79,9 +79,10 @@ and time span, and classifies each against the loaded profiles:
   `no_new_privs` set (sandboxed apps such as Chromium/Electron helpers, JVMs),
   which does not pick up a more-permissive profile while it runs; or the
   profile was never reloaded (`apparmor_parser -r`). Reload the profile if
-  needed and restart the program; adding the rule again does not help, so no
-  Allow/Deny action is offered. Denials logged before the rule was added show
-  up here too (compare **Last seen**);
+  needed and restart the program; adding the same rule again does not help.
+  The actions still let you add a different rule (e.g. with a wider path) or
+  edit the rule that allows it, for when that rule was a mistake. Denials
+  logged before the rule was added show up here too (compare **Last seen**);
 - **profile not loaded** — the denied profile is not in the loaded directory.
 
 Load a log in the Audit Log tab, then open the Denials sub-tab (it refreshes on
@@ -117,9 +118,21 @@ change and file:
   to add that matching rule there as well (or, if the peer profile isn't loaded,
   tells you exactly which rule to add where). Without both halves the access
   stays denied;
+- for an **allowed by rule (process runs an older profile)** denial, **Allow**
+  and **Deny** work as for an implicit one (the dialog names the rule that
+  already allows the access, so you know a new rule is only needed when you
+  want a different one), and **Edit the rule that allows this...** opens that
+  rule in the same editable field; on OK it is replaced in place in the
+  profile file, the rest of the file byte-for-byte unchanged. The edit must
+  stay exactly one rule (an empty one cancels). Nothing is written if the rule
+  is no longer in the file as it was loaded (the file changed since), or if
+  the edit would only duplicate another rule of the profile;
 - for an **explicit-deny** denial, **Reverse this deny rule to allow** — the
   matched `deny` rule is rewritten in place with its `deny` qualifier removed
-  (other qualifiers like `audit` are kept). Writes are crash-safe — the new contents are
+  (other qualifiers like `audit` are kept) — or **Edit this deny rule...**,
+  which replaces it in place like the edit above.
+
+Writes are crash-safe — the new contents are
 written to a temp file in the same directory, fsync'd, re-parsed for validity,
 and only then atomically `rename()`d over the original, so a crash mid-write
 cannot corrupt or lose the profile.

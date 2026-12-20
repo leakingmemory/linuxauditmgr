@@ -39,6 +39,7 @@ private:
     void onAllow(wxCommandEvent&);
     void onDeny(wxCommandEvent&);
     void onReverse(wxCommandEvent&);
+    void onEditRule(wxCommandEvent&);
     void onActionButton(wxCommandEvent&);
     void onListRightClick(wxListEvent&);
 
@@ -47,9 +48,13 @@ private:
     wxString detailFor(const apparmor::DenialGroup& g) const;
     bool selectionEditable() const;
     bool selectionReversible() const;
+    bool selectionRuleEditable() const;
     void popupActionMenu();
     void applyDecision(apparmor::Decision decision);
     void applyReverse();
+    // Edit the selection's matched rule (an allow rule the file already has,
+    // or an explicit deny rule) and replace it in place.
+    void applyEditRule();
     // After allowing a ptrace/signal access, offer to add the complementary
     // rule the peer profile needs (AppArmor mediates these on both ends).
     void maybeAddPeerRule(const apparmor::DenialGroup& g,

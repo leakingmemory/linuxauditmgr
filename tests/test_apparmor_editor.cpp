@@ -326,6 +326,117 @@ TEST_CASE("reverseDenyRule leaves the file untouched when the rule is gone") {
     std::filesystem::remove_all(path.parent_path());
 }
 
+TEST_CASE("replaceRuleInProfile rewrites exactly that rule in place") {
+    const std::string oldRule =
+        "owner /home/*/.local/share/JetBrains/Toolbox/apps/x/lib/a.so mr";
+    const std::string before =
+        "# demo profile\n"
+        "profile demo /usr/bin/demo {\n"
+        "  include <abstractions/base>\n"
+        "  /etc/a r,\n"
+        "  " + oldRule + ",   # the one\n"
+        "  deny /etc/shadow r,\n"
+        "  dbus send\n"
+        "       bus=session\n"
+        "       member=Hello,\n"
+        "\n"
+        "  profile child {\n"
+        "    /etc/a r,\n"
+        "  }\n"
+        "}\n";
+    auto path = writeTemp("replace.profile", before);
+
+    const std::string newRule = "owner /home/*/.local/share/JetBrains/Toolbox/** mr,";
+    auto res = replaceRuleInProfile(path.string(), "demo", oldRule, "  " + newRule + " ");
+    REQUIRE(res.ok);
+    CHECK_FALSE(res.unchanged);
+    CHECK(res.rule == newRule);
+    CHECK(res.message.starts_with("Replaced a rule in "));
+    // Only the rule's text changed; its comma, comment and the rest are kept.
+    std::string expected = before;
+    expected.replace(expected.find(oldRule), oldRule.size(),
+                     newRule.substr(0, newRule.size() - 1));
+    CHECK(slurp(path) == expected);
+
+    // A rule of a child profile, named as the kernel does; the parent's rule
+    // with the same text stays.
+    REQUIRE(replaceRuleInProfile(path.string(), "demo//child", "/etc/a r",
+                                 "/etc/{a,b} r,")
+                .ok);
+    // A rule spanning lines is found by its parsed text and becomes one line.
+    REQUIRE(replaceRuleInProfile(path.string(), "demo",
+                                 "dbus send        bus=session        member=Hello",
+                                 "dbus send bus=session member=Hello{,World},")
+                .ok);
+    expected.replace(expected.find("    /etc/a r,"), 13, "    /etc/{a,b} r,");
+    const std::string dbus = "dbus send\n       bus=session\n       member=Hello";
+    expected.replace(expected.find(dbus), dbus.size(),
+                     "dbus send bus=session member=Hello{,World}");
+    CHECK(slurp(path) == expected);
+
+    auto profs = parseText(slurp(path));
+    REQUIRE(profs.size() == 1);
+    CHECK(profs[0].rules.size() == 4);
+    REQUIRE(profs[0].children.size() == 1);
+    CHECK(profs[0].children[0].rules.at(0).raw == "/etc/{a,b} r");
+
+    std::filesystem::remove_all(path.parent_path());
+}
+
+TEST_CASE("replaceRuleInProfile refuses when the rule changed or the new one is bad") {
+    const std::string before = "profile demo {\n"
+                               "  /etc/a r,\n"
+                               "  /opt/app/** mr,\n"
+                               "  deny /etc/shadow r,\n"
+                               "}\n";
+    auto path = writeTemp("replace_refuse.profile", before);
+
+    // The rule is no longer there as it was parsed: the file changed since.
+    auto res = replaceRuleInProfile(path.string(), "demo", "/opt/app/** r", "/opt/** mr,");
+    CHECK_FALSE(res.ok);
+    CHECK(res.message.find("no longer in the profile") != std::string::npos);
+    CHECK_FALSE(replaceRuleInProfile(path.string(), "other", "/etc/a r", "/etc/b r,").ok);
+    CHECK(slurp(path) == before);
+
+    // Not exactly one rule, or not one line, or a block brace.
+    for (const char* bad : {"/etc/x r, /etc/y w,", "/etc/x r, # note",
+                            "/etc/x r,\n/etc/y w,", "/etc/x r} profile evil {",
+                            "/etc/x { r,", "signal (send, receive),", " , "}) {
+        INFO(bad);
+        CHECK(checkEditedRule(bad).has_value());
+        res = replaceRuleInProfile(path.string(), "demo", "/opt/app/** mr", bad);
+        CHECK_FALSE(res.ok);
+        CHECK(res.message.starts_with("The new rule cannot be written: "));
+        CHECK(slurp(path) == before);
+    }
+    CHECK_FALSE(checkEditedRule("/usr/{bin,lib}/x mr,").has_value());
+    CHECK_FALSE(checkEditedRule("  owner /home/*/** rw  ").has_value());
+
+    // The same rule up to whitespace: nothing to write.
+    res = replaceRuleInProfile(path.string(), "demo", "/opt/app/** mr", "/opt/app/**   mr");
+    CHECK(res.ok);
+    CHECK(res.unchanged);
+    CHECK(slurp(path) == before);
+
+    // Another rule the profile already has: it would only be duplicated.
+    res = replaceRuleInProfile(path.string(), "demo", "/opt/app/** mr", "/etc/a  r,");
+    CHECK_FALSE(res.ok);
+    CHECK(res.message.starts_with("The profile already has this rule (line 2)"));
+    CHECK(slurp(path) == before);
+
+    // An explicit deny rule can be edited too.
+    REQUIRE(replaceRuleInProfile(path.string(), "demo", "deny /etc/shadow r",
+                                 "deny /etc/shadow rw,")
+                .ok);
+    CHECK(slurp(path) == "profile demo {\n"
+                         "  /etc/a r,\n"
+                         "  /opt/app/** mr,\n"
+                         "  deny /etc/shadow rw,\n"
+                         "}\n");
+
+    std::filesystem::remove_all(path.parent_path());
+}
+
 TEST_CASE("reloadProfile is gated on root and refuses cleanly otherwise") {
     // The test suite does not run as root, so reapplying must refuse without
     // attempting to spawn apparmor_parser.
