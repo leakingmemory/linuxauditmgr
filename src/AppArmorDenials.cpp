@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <optional>
+#include <utility>
 
 namespace apparmor {
 namespace {
@@ -206,6 +208,49 @@ bool peerRuleMatches(const Rule& r, const Denial& d, const std::string& mode) {
     return true;
 }
 
+// The two paths of a `link` rule's text ("[subset] <name> -> <target>"),
+// quotes removed; nullopt if it is not of that form.
+std::optional<std::pair<std::string, std::string>> linkRulePaths(const std::string& text) {
+    std::vector<std::string> tokens;
+    std::string tok;
+    bool quoted = false;
+    for (char c : text) {
+        if (c == '"') {
+            quoted = !quoted;
+        } else if (!quoted && std::isspace(static_cast<unsigned char>(c))) {
+            if (!tok.empty())
+                tokens.push_back(std::move(tok));
+            tok.clear();
+        } else {
+            tok += c;
+        }
+    }
+    if (!tok.empty())
+        tokens.push_back(std::move(tok));
+    std::size_t i = 0;
+    if (i < tokens.size() && tokens[i] == "subset")
+        ++i;
+    if (tokens.size() != i + 3 || tokens[i + 1] != "->")
+        return std::nullopt;
+    return std::pair{tokens[i], tokens[i + 2]};
+}
+
+// A `link` rule of the wanted decision that covers a link denial: its name
+// and target globs match the new name and the link target.
+const Rule* matchingLinkRule(const Profile& prof, const Denial& d, Decision want) {
+    for (const auto& r : prof.rules) {
+        if (r.decision != want || r.kind != RuleKind::Link)
+            continue;
+        if (r.owner && !d.owner)
+            continue;
+        const auto paths = linkRulePaths(r.target);
+        if (paths && globMatch(paths->first, d.target) &&
+            globMatch(paths->second, d.linkTarget))
+            return &r;
+    }
+    return nullptr;
+}
+
 // Find the first rule in `prof` of the wanted decision that mediates `d`.
 // `effMask` is the access mask to test (the denied mask for denials, the
 // requested mask for allows): file-rule permissions for file rules, the access
@@ -213,6 +258,10 @@ bool peerRuleMatches(const Rule& r, const Denial& d, const std::string& mode) {
 // per-rule hit counter so they always agree.
 const Rule* firstMatchingRule(const Profile& prof, const Denial& d,
                               Decision want, const std::string& effMask) {
+    // A hard link: an explicit link rule first, then file rules as before.
+    if (isLinkDenial(d))
+        if (const Rule* r = matchingLinkRule(prof, d, want))
+            return r;
     const RuleKind wantKind = kindForOperation(d);
     for (const auto& r : prof.rules) {
         if (r.decision != want || r.kind != wantKind)
@@ -287,6 +336,9 @@ std::optional<Denial> aaEvent(const audit::Event& event, const char* verdict) {
         d.target = std::string(*name);
     else if (auto peer = avc->get("peer"))
         d.target = std::string(*peer);
+    if (d.operation == "link")
+        if (auto t = avc->get("target"))
+            d.linkTarget = std::string(*t);
 
     // AppArmor's `owner` conditional matches when the accessing task's fsuid
     // equals the file owner's uid (ouid). When the kernel logged both and they
@@ -299,6 +351,10 @@ std::optional<Denial> aaEvent(const audit::Event& event, const char* verdict) {
     return d;
 }
 } // namespace
+
+bool isLinkDenial(const Denial& d) {
+    return d.operation == "link" && !d.linkTarget.empty() && !d.target.empty();
+}
 
 std::optional<Denial> denialFromEvent(const audit::Event& event) {
     return aaEvent(event, "DENIED");

@@ -399,3 +399,63 @@ profile app /usr/bin/app {
         CHECK(groups[1].matchedRule == "/data/** rw");
     }
 }
+
+TEST_CASE("a hard-link denial keeps its link target and matches link rules") {
+    // What rustc's incremental build produces under a profile that gives
+    // deps/* mrix but the incremental files only rw (the link subset check).
+    const std::string line =
+        R"(type=AVC msg=audit(1.0:7): apparmor="DENIED" operation="link" class="file" )"
+        R"(profile="/opt/bin/claude" name="/home/u/RustroverProjects/p/target/debug/deps/p-1.rcgu.o" )"
+        R"(pid=9 comm="rustc" requested_mask="xm" denied_mask="xm" fsuid=1000 ouid=1000 )"
+        R"(target="/home/u/RustroverProjects/p/target/debug/incremental/p-x/s-y/z.o")";
+    auto d = denialFromEvent(eventFromLine(line));
+    REQUIRE(d.has_value());
+    CHECK(d->target == "/home/u/RustroverProjects/p/target/debug/deps/p-1.rcgu.o");
+    CHECK(d->linkTarget == "/home/u/RustroverProjects/p/target/debug/incremental/p-x/s-y/z.o");
+    CHECK(d->owner);
+    CHECK(isLinkDenial(*d));
+
+    // Other operations do not take a target= as a link target.
+    auto open = denialFromEvent(eventFromLine(
+        R"(type=AVC msg=audit(1.0:8): apparmor="DENIED" operation="open" class="file" )"
+        R"(profile="p" name="/x" requested_mask="r" denied_mask="r" target="/y")"));
+    REQUIRE(open.has_value());
+    CHECK(open->linkTarget.empty());
+    CHECK_FALSE(isLinkDenial(*open));
+
+    auto profiles = parseText(R"(
+/opt/bin/claude {
+  owner /home/*/RustroverProjects/**/target/*/deps/* mrix,
+  audit deny owner link /home/*/RustroverProjects/**/deps/** -> /home/*/RustroverProjects/**/incremental/**,
+}
+/other {
+  owner /home/*/RustroverProjects/**/target/*/deps/* rixm,
+}
+)");
+    std::vector<DenialGroup> groups = aggregateDenials({*d});
+    correlate(groups, profiles);
+    REQUIRE(groups.size() == 1);
+    CHECK(groups[0].correlation == Correlation::ExplicitDeny);
+    CHECK(groups[0].matchedRule.find("link") != std::string::npos);
+
+    // In a profile with only file rules for the new name it stays implicit:
+    // the deps/* file rule does not cover a link.
+    Denial other = *d;
+    other.profile = "/other";
+    groups = aggregateDenials({other});
+    correlate(groups, profiles);
+    REQUIRE(groups.size() == 1);
+    CHECK(groups[0].correlation == Correlation::Implicit);
+
+    // An allowed link is credited to the link rule that covers it.
+    auto allowProfiles = parseText(R"(
+/opt/bin/claude flags=(complain) {
+  owner link /home/*/RustroverProjects/**/deps/** -> /home/*/RustroverProjects/**/incremental/**,
+}
+)");
+    groups = aggregateDenials({*d});
+    correlateAllows(groups, allowProfiles);
+    REQUIRE(groups.size() == 1);
+    CHECK(groups[0].correlation == Correlation::AllowedByRule);
+    CHECK(groups[0].matchedRule.starts_with("owner link"));
+}

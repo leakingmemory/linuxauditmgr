@@ -25,7 +25,16 @@ struct Denial {
     std::string pid;
     double      timestamp = 0.0;
     bool        owner = false; // task fsuid == file ouid: an owner rule applies
+    // operation "link": the existing file the new name (`target`) would link
+    // to (the record's target= field); empty otherwise.
+    std::string linkTarget;
 };
+
+// A hard-link denial with a known link target. AppArmor denies a link when
+// the new name would get permissions its target lacks (the link "subset"
+// check); the denied mask lists those permissions. A file rule cannot fix
+// that; an explicit `link <name> -> <target>,` rule can.
+bool isLinkDenial(const Denial& d);
 
 // Extract an AppArmor denial from a parsed audit event, or nullopt if the event
 // is not an AppArmor DENIED record.

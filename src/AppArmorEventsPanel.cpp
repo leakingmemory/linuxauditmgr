@@ -585,6 +585,8 @@ wxString AppArmorEventsPanel::detailFor(const apparmor::DenialGroup& g) const {
                           : "   (class " + wxString::FromUTF8(d.klass) + ")"));
     line(wxString(allows ? "Allowed:     " : "Denied:      ") +
          wxString::FromUTF8(d.target));
+    if (!d.linkTarget.empty())
+        line("Link target: " + wxString::FromUTF8(d.linkTarget));
     line("Mask:        requested=" + wxString::FromUTF8(d.requestedMask) +
          "  denied=" + wxString::FromUTF8(d.deniedMask));
     line("Process:     " + wxString::FromUTF8(d.comm) + "  (pid " +
@@ -608,6 +610,17 @@ wxString AppArmorEventsPanel::detailFor(const apparmor::DenialGroup& g) const {
         line("");
         line("To permit it, add an allow rule to the profile; to silence it "
              "without allowing, add a `deny` rule.");
+        if (!allows && apparmor::isLinkDenial(d)) {
+            line("");
+            line("This is a hard link. AppArmor refuses a link when the new name "
+                 "would get permissions its target does not have (the link "
+                 "subset check); the denied mask (" +
+                 wxString::FromUTF8(d.deniedMask) +
+                 ") lists those. A file rule for the new name with these "
+                 "permissions cannot fix that. Allow suggests an explicit `link "
+                 "<name> -> <target>,` rule instead (widen it with globs); or "
+                 "give the target the same permissions.");
+        }
         if (d.klass == "ptrace" || d.klass == "signal") {
             line("");
             line("Note: " + wxString::FromUTF8(d.klass) +

@@ -231,6 +231,15 @@ std::optional<std::string> buildRule(const Denial& d, Decision decision) {
     const std::string mask = !d.deniedMask.empty() ? d.deniedMask
                                                    : d.requestedMask;
 
+    // A hard link denied by the link subset check: only an explicit link rule
+    // (which skips that check) helps; a file rule with the denied mask would
+    // give the new name those permissions again.
+    if (isLinkDenial(d)) {
+        const std::string ownerKw = d.owner ? "owner " : "";
+        return prefix + ownerKw + "link " + maybeQuote(d.target) + " -> " +
+               maybeQuote(d.linkTarget) + ',';
+    }
+
     switch (kindForDenial(d)) {
     case RuleKind::File: {
         // The audit mask may carry letters ('c' create, 'd' delete) that are
@@ -307,7 +316,7 @@ std::string setOwnerQualifier(const std::string& ruleText, bool owner) {
 
 bool ruleSupportsOwner(const std::string& ruleText) {
     auto r = parseSingleRule(ruleText);
-    return r && r->kind == RuleKind::File;
+    return r && (r->kind == RuleKind::File || r->kind == RuleKind::Link);
 }
 
 std::optional<std::string> buildPeerRule(const Denial& d, Decision decision) {
