@@ -244,9 +244,20 @@ std::optional<std::string> buildRule(const Denial& d, Decision decision) {
     case RuleKind::File: {
         // The audit mask may carry letters ('c' create, 'd' delete) that are
         // not valid rule permissions; translate to a real permission string.
-        const std::string perms = normalizeFilePerms(mask);
+        std::string perms = normalizeFilePerms(mask);
         if (d.target.empty() || perms.empty())
             return std::nullopt;
+        // An allow rule cannot grant a bare `x`: it needs an exec mode. Use
+        // `ix` (inherit this profile), plus `m` and `r`, since an executable
+        // is read and memory-mapped right after: "x" -> "mrix", "wx" ->
+        // "mrwix". A deny rule takes a plain `x`.
+        if (decision == Decision::Allow && perms.find('x') != std::string::npos) {
+            std::string rest;
+            for (char c : perms)
+                if (c != 'x' && c != 'm' && c != 'r')
+                    rest += c;
+            perms = "mr" + rest + "ix";
+        }
         // Qualifier order is `[deny] [owner] <path> <perms>,`. Emit `owner` when
         // the access was to a file the task owns (fsuid == ouid), matching the
         // tighter rule aa-logprof would suggest.

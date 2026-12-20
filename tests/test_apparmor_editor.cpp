@@ -478,5 +478,24 @@ TEST_CASE("buildRule suggests an explicit link rule for a hard-link denial") {
     // Without a known link target it stays a file rule.
     d.linkTarget.clear();
     d.target = "/home/u/x";
-    CHECK(*buildRule(d, Decision::Allow) == "/home/u/x xm,");
+    CHECK(*buildRule(d, Decision::Allow) == "/home/u/x mrix,");
+}
+
+TEST_CASE("buildRule gives exec allow rules an exec mode, read and mmap") {
+    Denial d;
+    d.profile = "/usr/bin/app";
+    d.operation = "exec";
+    d.klass = "file";
+    d.target = "/usr/bin/tool";
+    d.deniedMask = "x";
+    CHECK(*buildRule(d, Decision::Allow) == "/usr/bin/tool mrix,");
+    CHECK(*buildRule(d, Decision::Deny) == "deny /usr/bin/tool x,");
+    d.deniedMask = "rx";
+    CHECK(*buildRule(d, Decision::Allow) == "/usr/bin/tool mrix,");
+    d.deniedMask = "xm";
+    CHECK(*buildRule(d, Decision::Allow) == "/usr/bin/tool mrix,");
+    d.deniedMask = "wx";
+    CHECK(*buildRule(d, Decision::Allow) == "/usr/bin/tool mrwix,");
+    d.deniedMask = "r"; // no exec: unchanged
+    CHECK(*buildRule(d, Decision::Allow) == "/usr/bin/tool r,");
 }
