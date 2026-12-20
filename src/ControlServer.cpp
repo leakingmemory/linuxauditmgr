@@ -1,4 +1,5 @@
 #include "ControlServer.h"
+#include "AppArmorParser.h"
 #include "ControlPermissions.h"
 #include "ProfileIndex.h"
 
@@ -9,6 +10,8 @@
 
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -134,6 +137,8 @@ Response defaultHandler(const Request& r) {
     case Command::Logs:
     case Command::RequestLoaded:
     case Command::Loaded:
+    case Command::RequestProfile:
+    case Command::Profile:
         break;
     }
     return {r.clientId, false, "unsupported command"};
@@ -234,6 +239,61 @@ std::string formatLoadedPage(const std::vector<std::pair<std::string, std::strin
     return std::to_string(profiles.size()) + " " + std::to_string(next) + list;
 }
 
+std::string profileDirectory() {
+    if (const char* dir = std::getenv("LINUXAUDITMGR_APPARMOR_DIR"); dir && *dir)
+        return dir;
+    return "/etc/apparmor.d";
+}
+
+namespace {
+
+// Does `p` (named `prefix` + its name) or one of its children have `name`?
+bool defines(const apparmor::Profile& p, const std::string& prefix, const std::string& name) {
+    std::string own = p.name;
+    if (!prefix.empty() && own.starts_with('^'))
+        own.erase(0, 1); // a hat: the kernel names it parent//hat
+    const std::string full = prefix + own;
+    if (full == name)
+        return true;
+    for (const auto& c : p.children)
+        if (defines(c, full + "//", name))
+            return true;
+    return false;
+}
+
+} // namespace
+
+std::optional<ProfileText> findProfileSource(const std::string& dir, const std::string& name) {
+    if (name.empty())
+        return std::nullopt;
+    const apparmor::ParseResult parsed = apparmor::parseDirectory(dir);
+    for (const auto& p : parsed.profiles) {
+        if (p.sourceFile.empty() || !defines(p, "", name))
+            continue;
+        // sourceFile is the file's name within `dir`.
+        const std::string file = (std::filesystem::path(dir) / p.sourceFile).string();
+        std::ifstream in(file, std::ios::binary);
+        if (!in)
+            return std::nullopt;
+        std::ostringstream text;
+        text << in.rdbuf();
+        if (in.bad())
+            return std::nullopt;
+        return ProfileText{file, text.str()};
+    }
+    return std::nullopt;
+}
+
+std::string formatProfilePage(const ProfileText& p, std::size_t start) {
+    // "<size> <next> <file> <chunk>", file and chunk base64.
+    start = std::min(start, p.text.size());
+    const std::string file = base64Encode(p.file);
+    const std::size_t room = kTextSize - 1 - 24 - file.size() - 2;
+    const std::size_t take = std::min(p.text.size() - start, room / 4 * 3);
+    return std::to_string(p.text.size()) + " " + std::to_string(start + take) + " " + file +
+           " " + base64Encode(std::string_view(p.text).substr(start, take));
+}
+
 namespace {
 
 Response requestState(const Request& r, Permissions::State state) {
@@ -253,10 +313,15 @@ Response requestState(const Request& r, Permissions::State state) {
 } // namespace
 
 ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index,
-                                   LoadedSource loaded) {
+                                   LoadedSource loaded, ProfileSource profiles) {
     if (!loaded)
         loaded = readLoadedProfiles;
-    return [&perms, &index, loaded = std::move(loaded)](const Request& r) -> Response {
+    if (!profiles)
+        profiles = [](const std::string& name) {
+            return findProfileSource(profileDirectory(), name);
+        };
+    return [&perms, &index, loaded = std::move(loaded),
+            profiles = std::move(profiles)](const Request& r) -> Response {
         switch (r.command) {
         case Command::RequestProfiles:
             return requestState(r, perms.request(r.peer, "profiles"));
@@ -292,6 +357,19 @@ ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIn
                         "cannot read the loaded profiles (is AppArmor enabled, and "
                         "linuxauditmgr running as root?)"};
             return {r.clientId, true, formatLoadedPage(parseLoadedProfiles(*text), r.start)};
+        }
+        case Command::RequestProfile:
+            // Only profiles a file defines: the name ends up in the dialog.
+            if (!profiles(r.arg))
+                return {r.clientId, false, "no such profile in " + profileDirectory()};
+            return requestState(r, perms.request(r.peer, "profile:" + r.arg));
+        case Command::Profile: {
+            const auto source = profiles(r.arg);
+            if (!source)
+                return {r.clientId, false, "no such profile in " + profileDirectory()};
+            if (!perms.useForRead(r.peer, "profile:" + r.arg, r.start == 0))
+                return {r.clientId, false, "permission required"};
+            return {r.clientId, true, formatProfilePage(*source, r.start)};
         }
         default:
             return defaultHandler(r);

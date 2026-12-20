@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <thread>
 #include <cstdlib>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,11 +58,17 @@ Commands:
             Ask the user for permission to use `loaded`.
   loaded    List the AppArmor profiles loaded in the kernel, with their modes
             (enforce, complain, ...). Needs permission first.
+  request profile <profile>
+            Ask the user for permission to read one profile's source.
+  profile <profile>
+            Print the profile file that defines a profile (from
+            /etc/apparmor.d). Needs that profile's permission first.
 
 Permissions: some commands need the user's approval. Run
 `linuxauditmgr-ctl request <what> --wait`, then the command (`request
 profiles` for `profiles`; `request logs <profile>` for `logs <profile>`, once
-per profile; `request loaded` for `loaded`). A permission is
+per profile; `request loaded` for `loaded`; `request profile <profile>` for
+`profile <profile>`, once per profile). A permission is
 for your user *and* your AppArmor label (see `whoami`), and lasts for one use
 or until linuxauditmgr exits, as the user chose.
 
@@ -145,6 +152,9 @@ Usage:
 <what> is the permission:
   profiles          use `linuxauditmgr-ctl profiles`
   loaded            use `linuxauditmgr-ctl loaded`
+  profile <profile> use `linuxauditmgr-ctl profile <profile>`, for that one
+                    profile; it must be defined in a file in /etc/apparmor.d
+                    (otherwise the request is refused without asking: exit 2)
   logs <profile>    use `linuxauditmgr-ctl logs <profile>`, for that one
                     profile, which must have messages in the loaded log
                     (otherwise the request is refused without asking: exit 2)
@@ -170,9 +180,9 @@ Exit status: 0 granted, 2 denied (or too many requests waiting), 6 still
 pending (without --wait), 4 gave up waiting (--wait with --timeout), 3 not
 running, 1 other errors.
 
-Allow once means one use: one `profiles` call, one `loaded` call, or one read
-of a profile's logs (`logs` and `loaded` page through their lists within 10
-minutes).
+Allow once means one use: one `profiles` call, one `loaded` call, one read of
+a profile's logs, or one read of a profile (`logs`, `loaded` and `profile` read
+in pages, within 10 minutes).
 
 Examples:
   linuxauditmgr-ctl request profiles --wait && linuxauditmgr-ctl profiles
@@ -264,6 +274,36 @@ Example:
   linuxauditmgr-ctl request loaded --wait && linuxauditmgr-ctl loaded
 )HELP";
 
+constexpr std::string_view kProfile = R"HELP(linuxauditmgr-ctl profile: an AppArmor profile's source
+
+Usage:
+  linuxauditmgr-ctl [--socket PATH] [--timeout SECONDS] [--json] profile <profile>
+
+Prints the profile file that defines AppArmor profile <profile>, exactly as
+it is on disk: the whole file under /etc/apparmor.d (or the directory
+linuxauditmgr was told to use), including any other profiles in that file.
+Many profile files are readable by root only; linuxauditmgr reads it for you.
+<profile> is a profile name as `loaded` prints it, e.g. /opt/bin/claude; a
+child profile or hat is named parent//child. Files the profile includes
+(abstractions/, local/, ...) are not printed.
+
+Needs permission for that profile: `linuxauditmgr-ctl request profile
+<profile> --wait` first. A permission granted "once" covers one complete read.
+
+Output:
+  text:   the file's contents on standard output; its path on standard
+          error ("linuxauditmgr-ctl: <profile> is defined in <file>").
+  --json: {"command": "profile", "profile": "<profile>", "status": "ok",
+           "file": "/etc/apparmor.d/...", "text": "<the file>"}
+
+Exit status: 0 OK, 5 permission required, 2 refused (e.g. no file defines
+that profile), 3 not running, 4 no reply in time, 1 other errors.
+
+Example:
+  linuxauditmgr-ctl request profile /opt/bin/claude --wait &&
+    linuxauditmgr-ctl profile /opt/bin/claude
+)HELP";
+
 struct Command {
     std::string_view name;
     std::string_view request; // the line sent to the service
@@ -277,6 +317,7 @@ constexpr Command kCommands[] = {
     {"profiles", "PROFILES", kProfiles},
     {"logs", "LOGS", kLogs},
     {"loaded", "LOADED", kLoaded},
+    {"profile", "PROFILE", kProfile},
 };
 
 // Permissions `request` can ask for: the argument and the request line.
@@ -288,6 +329,7 @@ constexpr Permission kPermissions[] = {
     {"profiles", "REQUEST PROFILES"},
     {"logs", "REQUEST LOGS"}, // + the hex-encoded profile
     {"loaded", "REQUEST LOADED"},
+    {"profile", "REQUEST PROFILE"}, // + the hex-encoded profile
 };
 
 const Command* find(std::string_view name) {
@@ -442,6 +484,78 @@ int readLogs(const std::string& socketPath, const std::string& profile, double t
         }
         out += "]}\n";
         std::fwrite(out.data(), 1, out.size(), stdout);
+    }
+    return kOk;
+}
+
+// `profile <profile>`: page through PROFILE until the end of the file.
+int readProfile(const std::string& socketPath, const std::string& profile, double timeoutSecs,
+                bool json) {
+    using Status = control::ClientResult::Status;
+    const auto timeout = std::chrono::milliseconds(static_cast<long long>(timeoutSecs * 1000));
+    const std::string hex = control::hexEncode(profile);
+    std::string file, text;
+    std::size_t start = 0;
+    for (;;) {
+        const control::ClientResult r = control::request(
+            socketPath, "PROFILE " + hex + " " + std::to_string(start), timeout);
+        if (r.status != Status::Ok) {
+            int code = kError;
+            const char* status = "error";
+            std::string msg = r.text;
+            switch (r.status) {
+            case Status::Refused:
+                code = kRefused;
+                status = "refused";
+                if (r.text == "permission required") {
+                    code = kPermissionRequired;
+                    status = "permission-required";
+                    msg = "permission required: run `linuxauditmgr-ctl request profile " +
+                          profile + " --wait` first";
+                }
+                break;
+            case Status::NotRunning: code = kNotRunning; status = "not-running"; break;
+            case Status::Timeout: code = kTimeout; status = "timeout"; break;
+            default: break;
+            }
+            if (json)
+                std::printf("{\"command\": \"profile\", \"profile\": %s, \"status\": %s, "
+                            "\"error\": %s}\n",
+                            jsonString(profile).c_str(), jsonString(status).c_str(),
+                            jsonString(msg).c_str());
+            else
+                std::fprintf(stderr, "linuxauditmgr-ctl: %s%s\n",
+                             code == kRefused ? "linuxauditmgr refused the request: " : "",
+                             msg.c_str());
+            return code;
+        }
+        // "<size> <next> <file> <chunk>"
+        std::istringstream in(r.text);
+        std::size_t size = 0, next = 0;
+        std::string fileB64, chunkB64;
+        in >> size >> next >> fileB64 >> chunkB64;
+        const auto f = control::base64Decode(fileB64);
+        const auto chunk = control::base64Decode(chunkB64);
+        if (!in.eof() || !f || !chunk || next < start) {
+            std::fprintf(stderr, "linuxauditmgr-ctl: malformed reply from linuxauditmgr\n");
+            return kError;
+        }
+        file = *f;
+        text += *chunk;
+        // Done at the end, or if nothing came (the file shrank meanwhile).
+        if (next >= size || next == start)
+            break;
+        start = next;
+    }
+    if (json) {
+        std::string out = "{\"command\": \"profile\", \"profile\": " + jsonString(profile) +
+                          ", \"status\": \"ok\", \"file\": " + jsonString(file) +
+                          ", \"text\": " + jsonString(text) + "}\n";
+        std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+        std::fprintf(stderr, "linuxauditmgr-ctl: %s is defined in %s\n", profile.c_str(),
+                     file.c_str());
+        std::fwrite(text.data(), 1, text.size(), stdout);
     }
     return kOk;
 }
@@ -647,7 +761,8 @@ int main(int argc, char** argv) {
     };
     if (cmd->name == "request") {
         if (words.size() < 2)
-            return usage("request needs the permission to ask for (profiles, logs <profile>, loaded)",
+            return usage("request needs the permission to ask for (profiles, logs <profile>, loaded, "
+                         "profile <profile>)",
                          cmd->name);
         for (const auto& p : kPermissions)
             if (p.name == words[1]) {
@@ -656,11 +771,12 @@ int main(int argc, char** argv) {
             }
         if (permission.empty())
             return usage("there is no permission \"" + std::string(words[1]) +
-                             "\"; the permissions are: profiles, logs <profile>, loaded",
+                             "\"; the permissions are: profiles, logs <profile>, loaded, "
+                             "profile <profile>",
                          cmd->name);
-        if (permission == "logs") {
+        if (permission == "logs" || permission == "profile") {
             if (auto err = takeProfile(2); !err.empty())
-                return usage("request logs " + err, cmd->name);
+                return usage("request " + std::string(permission) + " " + err, cmd->name);
             requestLine += " " + control::hexEncode(profile);
         } else if (words.size() > 2) {
             return usage("unexpected argument \"" + std::string(words[2]) + "\"", cmd->name);
@@ -671,6 +787,12 @@ int main(int argc, char** argv) {
         if (wait)
             return usage("--wait is only for `request`", cmd->name);
         return readLogs(socketPath, profile, timeoutSecs, json);
+    } else if (cmd->name == "profile") {
+        if (auto err = takeProfile(1); !err.empty())
+            return usage("profile " + err, cmd->name);
+        if (wait)
+            return usage("--wait is only for `request`", cmd->name);
+        return readProfile(socketPath, profile, timeoutSecs, json);
     } else if (cmd->name == "loaded") {
         if (words.size() > 1)
             return usage("unexpected argument \"" + std::string(words[1]) + "\"", cmd->name);

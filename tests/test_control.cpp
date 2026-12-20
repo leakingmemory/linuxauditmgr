@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <mutex>
@@ -47,7 +49,7 @@ TEST_CASE("control: request lines are parsed strictly", "[control]") {
     CHECK(parseLine("request  profiles").command == Command::RequestProfiles);
     CHECK(parseLine("REQUEST PROFILES now").error == "unexpected arguments");
     CHECK(parseLine("PROFILES all").error == "unexpected arguments");
-    CHECK(parseLine("REQUEST").error == "REQUEST needs what to request (PROFILES, LOGS, LOADED)");
+    CHECK(parseLine("REQUEST").error == "REQUEST needs what to request (PROFILES, LOGS, LOADED, PROFILE)");
     CHECK(parseLine("REQUEST ROOT").error == "unknown permission");
     // Arguments: a hex profile name (decoded, printable only) and a start.
     const std::string claude = hexEncode("/opt/bin/claude");
@@ -67,6 +69,17 @@ TEST_CASE("control: request lines are parsed strictly", "[control]") {
     CHECK(parseLine("LOGS " + std::string(512, 'a')).error ==
           "the profile name must be hex, at most 255 bytes");
     CHECK(parseLine("LOGS " + claude + " x1").error == "the start must be a number");
+    // REQUEST PROFILE <hex>; PROFILE <hex> [start]
+    p = parseLine("request profile " + claude);
+    CHECK(p.command == Command::RequestProfile);
+    CHECK(p.arg == "/opt/bin/claude");
+    p = parseLine("PROFILE " + claude + " 300");
+    CHECK(p.command == Command::Profile);
+    CHECK(p.start == 300);
+    CHECK(parseLine("PROFILE").error == "PROFILE needs the profile name, hex-encoded");
+    CHECK(parseLine("REQUEST PROFILE " + claude + " 1").error == "unexpected arguments");
+    CHECK(parseLine("REQUEST LOGS " + claude + " 1").error == "unexpected arguments");
+    CHECK(parseLine("REQUEST PROFILES").command == Command::RequestProfiles);
     // LOADED [start]
     CHECK(parseLine("request loaded").command == Command::RequestLoaded);
     CHECK(parseLine("REQUEST LOADED now").error == "unexpected arguments");
@@ -691,4 +704,103 @@ TEST_CASE("control: loaded profiles need the user's permission end to end", "[co
     const ClientResult failed = request(path, "LOADED", 3s);
     CHECK(failed.status == ClientResult::Status::Refused);
     CHECK(failed.text.starts_with("cannot read the loaded profiles"));
+}
+
+namespace {
+
+std::string scratchDir(const std::string& name) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lam_" + name + "_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    return dir.string();
+}
+
+void writeFile(const std::string& path, const std::string& content) {
+    std::ofstream(path) << content;
+}
+
+} // namespace
+
+TEST_CASE("control: a profile's source file is found by name", "[control]") {
+    const std::string dir = scratchDir("profile-source");
+    writeFile(dir + "/usr.bin.foo", "abi <abi/3.0>,\n"
+                                    "/usr/bin/foo {\n"
+                                    "  /etc/foo r,\n"
+                                    "  ^hat {\n    /tmp/x rw,\n  }\n"
+                                    "  profile child {\n    /tmp/y r,\n  }\n"
+                                    "}\n");
+    writeFile(dir + "/bar", "profile bar /usr/bin/bar flags=(complain) {\n  /x r,\n}\n");
+    auto found = findProfileSource(dir, "/usr/bin/foo");
+    REQUIRE(found);
+    CHECK(found->file == dir + "/usr.bin.foo");
+    CHECK(found->text.starts_with("abi <abi/3.0>,"));
+    CHECK(findProfileSource(dir, "/usr/bin/foo//hat"));
+    CHECK(findProfileSource(dir, "/usr/bin/foo//child"));
+    REQUIRE(findProfileSource(dir, "bar"));
+    CHECK(findProfileSource(dir, "bar")->file == dir + "/bar");
+    CHECK_FALSE(findProfileSource(dir, "/usr/bin/bar")); // an attachment, not a name
+    CHECK_FALSE(findProfileSource(dir, "/usr/bin/nothing"));
+    CHECK_FALSE(findProfileSource(dir, "child"));
+    CHECK_FALSE(findProfileSource(dir, ""));
+}
+
+TEST_CASE("control: a profile needs that profile's permission end to end", "[control]") {
+    std::vector<Permissions::Pending> asked;
+    std::mutex m;
+    Permissions perms([&](const Permissions::Pending& p) {
+        std::lock_guard lock(m);
+        asked.push_back(p);
+    });
+    apparmor::ProfileIndex index;
+    // Big enough to take several pages.
+    std::string text = "/opt/bin/claude {\n";
+    for (int i = 0; i < 3000; ++i)
+        text += "  /some/fairly/long/path/number/" + std::to_string(i) + " r,\n";
+    text += "}\n";
+    auto source = [&](const std::string& name) -> std::optional<ProfileText> {
+        if (name == "/opt/bin/claude")
+            return ProfileText{"/etc/apparmor.d/opt.bin.claude", text};
+        return std::nullopt;
+    };
+    Harness h(makeHandler(perms, index, {}, source));
+    const std::string path = "@linuxauditmgr-test-" + std::to_string(::getpid());
+    const std::string claude = hexEncode("/opt/bin/claude");
+
+    CHECK(request(path, "REQUEST PROFILE " + hexEncode("/no/such"), 3s).text.starts_with(
+        "no such profile in "));
+    CHECK(asked.empty());
+    CHECK(request(path, "PROFILE " + claude, 3s).text == "permission required");
+    CHECK(request(path, "REQUEST PROFILE " + claude, 3s).text == "pending");
+    std::uint64_t id = 0;
+    {
+        std::lock_guard lock(m);
+        REQUIRE(asked.size() == 1);
+        CHECK(asked[0].what == "profile:/opt/bin/claude");
+        id = asked[0].id;
+    }
+    perms.decide(id, Grant::Once);
+
+    std::string got;
+    std::size_t start = 0;
+    int pages = 0;
+    for (; pages < 50; ++pages) {
+        const ClientResult r =
+            request(path, "PROFILE " + claude + " " + std::to_string(start), 3s);
+        REQUIRE(r.status == ClientResult::Status::Ok);
+        std::istringstream in(r.text);
+        std::size_t size = 0, next = 0;
+        std::string file, chunk;
+        in >> size >> next >> file >> chunk;
+        CHECK(size == text.size());
+        CHECK(*base64Decode(file) == "/etc/apparmor.d/opt.bin.claude");
+        got += *base64Decode(chunk);
+        if (next >= size)
+            break;
+        CHECK(next > start);
+        start = next;
+    }
+    CHECK(pages > 0); // more than one page
+    CHECK(got == text);
+    CHECK(request(path, "PROFILE " + claude, 3s).text == "permission required"); // once
 }

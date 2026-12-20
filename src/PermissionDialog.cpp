@@ -33,6 +33,10 @@ wxString PermissionDialog::describePermission(const std::string& what) {
     if (what == "loaded")
         return "see which AppArmor profiles are loaded in the kernel, with their modes "
                "(enforce, complain, ...)";
+    // The profile name is one a profile file defines (the server checks).
+    if (what.starts_with("profile:"))
+        return "read the AppArmor profile \"" + wxString::FromUTF8(what.substr(8)) +
+               "\" (the whole file that defines it, under /etc/apparmor.d)";
     // The profile name is one from the loaded log (the server checks that).
     if (what.starts_with("logs:"))
         return "read the raw audit log messages of the AppArmor profile \"" +

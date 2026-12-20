@@ -75,9 +75,34 @@ class Permissions;
 //
 // `loaded` reads the kernel's list of loaded profiles (the text of
 // kLoadedProfilesPath); nullopt when it cannot be read.
+//
+//   REQUEST PROFILE <p> -> as REQUEST PROFILES, for profile <p>'s source;
+//                       "ERR no such profile ..." if no file in the profile
+//                       directory defines it (then nobody is asked)
+//   PROFILE <p> [start] -> "OK <size> <next> <file> <text>": bytes
+//                       [start, next) of the file that defines <p>, out of
+//                       <size>; <file> and <text> base64 | ERR
+//
+// `profiles` finds the file that defines a profile; by default
+// findProfileSource(profileDirectory(), name).
 using LoadedSource = std::function<std::optional<std::string>()>;
+struct ProfileText {
+    std::string file; // the file that defines the profile
+    std::string text; // its contents
+};
+using ProfileSource = std::function<std::optional<ProfileText>(const std::string& name)>;
 ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index,
-                                   LoadedSource loaded = {});
+                                   LoadedSource loaded = {}, ProfileSource profiles = {});
+
+// The profile directory: /etc/apparmor.d, or $LINUXAUDITMGR_APPARMOR_DIR.
+std::string profileDirectory();
+
+// The file in `dir` that defines profile `name` (a top-level profile, or a
+// child as "parent//child"), and its text; nullopt if none does.
+std::optional<ProfileText> findProfileSource(const std::string& dir, const std::string& name);
+
+// One PROFILE page of `p` from byte `start`, cut to fit a reply.
+std::string formatProfilePage(const ProfileText& p, std::size_t start);
 
 // The kernel's list of loaded AppArmor profiles, one "<name> (<mode>)" per
 // line. Only root can read it.

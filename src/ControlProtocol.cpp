@@ -35,7 +35,7 @@ std::optional<std::string> read(const char (&src)[N]) {
 
 bool validCommand(std::uint32_t c) {
     return c >= static_cast<std::uint32_t>(Command::Ping) &&
-           c <= static_cast<std::uint32_t>(Command::Loaded);
+           c <= static_cast<std::uint32_t>(Command::Profile);
 }
 
 } // namespace
@@ -86,15 +86,15 @@ ParsedLine parseLine(std::string_view line) {
     if (words.empty())
         return failed("empty request");
 
-    // Commands with arguments: a hex-encoded profile name, and for LOGS an
-    // optional start index. The name must decode to printable ASCII.
-    const bool requestLogs = words.size() >= 2 && words[0] == "REQUEST" && words[1] == "LOGS";
-    const bool logs = words[0] == "LOGS";
-    if (requestLogs || logs) {
-        // REQUEST LOGS <hex>; LOGS <hex> [start]
-        const std::size_t at = requestLogs ? 2 : 1;
+    // Commands with arguments: a hex-encoded profile name, and for LOGS and
+    // PROFILE an optional start. The name must decode to printable ASCII.
+    const bool isRequest = words.size() >= 2 && words[0] == "REQUEST";
+    const std::string& verb = isRequest ? words[1] : words[0];
+    if (verb == "LOGS" || verb == "PROFILE") {
+        // REQUEST LOGS <hex>; LOGS <hex> [start]; the same for PROFILE
+        const std::size_t at = isRequest ? 2 : 1;
         if (words.size() <= at)
-            return failed("LOGS needs the profile name, hex-encoded");
+            return failed(verb + " needs the profile name, hex-encoded");
         if (words.size() > 3)
             return failed("unexpected arguments");
         const std::string& hex = words[at];
@@ -117,8 +117,11 @@ ParsedLine parseLine(std::string_view line) {
                 return failed("the profile name must be printable ASCII");
             name.push_back(c);
         }
-        ParsedLine out{requestLogs ? Command::RequestLogs : Command::Logs, {}, name, 0};
-        if (logs && words.size() == 3) {
+        const bool profile = verb == "PROFILE";
+        const Command command = isRequest ? (profile ? Command::RequestProfile : Command::RequestLogs)
+                                          : (profile ? Command::Profile : Command::Logs);
+        ParsedLine out{command, {}, name, 0};
+        if (!isRequest && words.size() == 3) {
             const std::string& n = words[2];
             if (n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos)
                 return failed("the start must be a number");
@@ -163,7 +166,7 @@ ParsedLine parseLine(std::string_view line) {
         if (joined.starts_with(std::string(p.text) + ' '))
             return failed("unexpected arguments");
     if (words[0] == "REQUEST")
-        return failed(words.size() == 1 ? "REQUEST needs what to request (PROFILES, LOGS, LOADED)"
+        return failed(words.size() == 1 ? "REQUEST needs what to request (PROFILES, LOGS, LOADED, PROFILE)"
                                                 : "unknown permission");
     return failed("unknown command");
 }

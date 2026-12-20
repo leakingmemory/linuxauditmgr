@@ -309,6 +309,16 @@ does not depend on the log loaded in the window.
 linuxauditmgr-ctl request loaded --wait && linuxauditmgr-ctl loaded
 ```
 
+`profile <profile>` prints the file under `/etc/apparmor.d` that defines a
+profile (by its name as `loaded` prints it; child profiles as
+`parent//child`), exactly as on disk, so a caller can read profiles that are
+root-only. It needs its own permission per profile (`request profile
+<profile>`), and only profiles a file defines can be asked for.
+
+```sh
+linuxauditmgr-ctl request profile /opt/bin/claude --wait && linuxauditmgr-ctl profile /opt/bin/claude
+```
+
 Exit status: 0 OK, 1 error, 2 refused (or denied), 3 not running, 4 timeout,
 5 permission required, 6 request still pending. `--socket PATH` (or `$LINUXAUDITMGR_SOCKET`) picks another socket;
 `--json` prints one JSON object. The help is written so an agent can learn the

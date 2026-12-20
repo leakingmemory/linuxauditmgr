@@ -43,6 +43,12 @@ enum class Command : std::uint32_t {
     RequestLoaded = 7,
     // One page of the loaded profiles ("LOADED [start]"); needs permission.
     Loaded = 8,
+    // Ask for permission to read one profile's source
+    // ("REQUEST PROFILE <hex profile>").
+    RequestProfile = 9,
+    // One page of the source file that defines a profile
+    // ("PROFILE <hex profile> [start]"); needs that profile's permission.
+    Profile = 10,
 };
 
 // Longest profile name a request may carry (bytes, before hex encoding).
@@ -64,10 +70,10 @@ struct Peer {
 struct ParsedLine {
     std::optional<Command> command;
     std::string error; // set when command is empty
-    // REQUEST LOGS / LOGS: the profile name, decoded from hex: printable
+    // REQUEST LOGS / LOGS / REQUEST PROFILE / PROFILE: the profile name, decoded from hex: printable
     // ASCII, 1 to kMaxArg bytes.
     std::string arg;
-    // LOGS / LOADED: the first entry to return.
+    // LOGS / LOADED: the first entry to return; PROFILE: the first byte.
     std::uint32_t start = 0;
 };
 
