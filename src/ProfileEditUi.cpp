@@ -29,10 +29,15 @@ EditOutcome reapplyAfterEdit(const apparmor::EditResult& r, const wxString& file
     EditOutcome out;
     out.text = wxString::FromUTF8(r.message);
     if (reapply) {
+        // Also when the file was unchanged: reloading is harmless, and loads
+        // the rule if the file was edited but never reloaded.
         const apparmor::ReloadResult rr = apparmor::reloadProfile(file.ToStdString());
         out.text += "\n\n" + wxString::FromUTF8(rr.message);
         out.reloaded = rr.ok;
         out.reloadFailed = !rr.ok; // the change was written, but reload failed
+    } else if (r.unchanged) {
+        out.text += "\n\nIf the profile was not reloaded since the rule was "
+                    "added, reload it (apparmor_parser -r).";
     } else {
         out.text += "\n\nReload AppArmor (apparmor_parser -r) to apply it.";
     }

@@ -399,16 +399,63 @@ std::optional<std::string> buildPeerRule(const Denial& d, Decision decision) {
 
 namespace {
 
+// A rule's text without its leading qualifiers (audit, deny, allow, owner) and
+// trailing comma, with whitespace outside quotes collapsed to single spaces.
+std::string ruleBody(const std::string& text) {
+    std::vector<std::string> tokens;
+    std::string tok;
+    bool quoted = false;
+    for (char c : text) {
+        if (c == '"')
+            quoted = !quoted;
+        if (!quoted && std::isspace(static_cast<unsigned char>(c))) {
+            if (!tok.empty())
+                tokens.push_back(std::move(tok));
+            tok.clear();
+        } else {
+            tok += c;
+        }
+    }
+    if (!tok.empty())
+        tokens.push_back(std::move(tok));
+    if (!tokens.empty())
+        while (!tokens.back().empty() && tokens.back().back() == ',')
+            tokens.back().pop_back();
+    std::string body;
+    std::size_t i = 0;
+    while (i < tokens.size() && (tokens[i] == "audit" || tokens[i] == "deny" ||
+                                 tokens[i] == "allow" || tokens[i] == "owner"))
+        ++i;
+    for (; i < tokens.size(); ++i)
+        if (!tokens[i].empty())
+            body += (body.empty() ? "" : " ") + tokens[i];
+    return body;
+}
+
+// Is `rule` already in the profile: same qualifiers (in any order) and the
+// same text up to whitespace?
+bool profileHasRule(const Profile& prof, const Rule& rule) {
+    const std::string body = ruleBody(rule.raw);
+    for (const Rule& e : prof.rules)
+        if (e.kind == rule.kind && e.decision == rule.decision &&
+            e.audit == rule.audit && e.owner == rule.owner &&
+            ruleBody(e.raw) == body)
+            return true;
+    return false;
+}
+
 // Insert `rule` into the named profile in `original` (the text of `file`),
 // trimming the permissions it covers from existing rules: the new text, or
 // nullopt with `error` set. Adds to `trimmed` / `deleted` the rules it
-// trimmed / removed.
+// trimmed / removed. When the profile already has the rule, returns
+// `original` unchanged and sets `present`.
 std::optional<std::string> insertRule(const std::string& original,
                                       const std::string& file,
                                       const std::string& profileName,
                                       const std::string& rule,
                                       std::string& error, std::size_t& trimmed,
-                                      std::size_t& deleted) {
+                                      std::size_t& deleted, bool& present) {
+    present = false;
     auto profiles = parseText(original, file);
     const Profile* prof = findProfile(profiles, profileName);
     if (!prof) {
@@ -418,6 +465,12 @@ std::optional<std::string> insertRule(const std::string& original,
     if (prof->bodyEndOffset == 0 || prof->bodyEndOffset >= original.size()) {
         error = "Could not locate the body of profile '" + profileName + "'";
         return std::nullopt;
+    }
+
+    // Adding a rule the profile already has would only duplicate it.
+    if (auto nr = parseSingleRule(rule); nr && profileHasRule(*prof, *nr)) {
+        present = true;
+        return original;
     }
 
     std::vector<Edit> edits;
@@ -516,14 +569,23 @@ EditResult addRuleToProfile(const std::string& file,
     }
 
     std::size_t trimmed = 0, deleted = 0;
+    bool present = false;
     const auto content = insertRule(original, file, profileName, rule,
-                                    res.message, trimmed, deleted);
+                                    res.message, trimmed, deleted, present);
     if (!content)
         return res;
+    if (present) {
+        res.ok = true;
+        res.unchanged = true;
+        res.message = "The rule is already in the profile; nothing was added.\n"
+                      "    " + rule + "\nFile: " + file;
+        return res;
+    }
     if (!atomicReplace(file, *content, res.message))
         return res;
 
     res.ok = true;
+    res.added = 1;
     res.message = "Added to " + file + ":\n    " + rule;
     describeSubsumed(res.message, trimmed, deleted);
     return res;
@@ -547,27 +609,52 @@ EditResult addRulesToProfile(const std::string& file,
         return res;
     }
 
-    // Insert them one after the other in memory; write once at the end.
+    // Insert them one after the other in memory; write once at the end. A
+    // rule already there (also one added earlier in this loop) is skipped.
     std::string content = original;
     std::size_t trimmed = 0, deleted = 0;
+    std::vector<std::string> added, present;
     for (const auto& rule : rules) {
         std::string error;
+        bool there = false;
         auto next = insertRule(content, file, profileName, rule, error, trimmed,
-                               deleted);
+                               deleted, there);
         if (!next) {
             res.message = error + " (adding " + rule + "); no rule was added";
             return res;
         }
+        (there ? present : added).push_back(rule);
         content = std::move(*next);
+    }
+
+    auto list = [&](const std::vector<std::string>& v) {
+        for (const auto& rule : v)
+            res.message += "\n    " + rule;
+    };
+    if (added.empty()) {
+        res.ok = true;
+        res.unchanged = true;
+        res.message = rules.size() == 1
+                          ? "The rule is already in the profile; nothing was added."
+                          : "All " + std::to_string(rules.size()) +
+                                " rules are already in the profile; nothing was "
+                                "added.";
+        list(present);
+        res.message += "\nFile: " + file;
+        return res;
     }
     if (!atomicReplace(file, content, res.message))
         return res;
 
     res.ok = true;
-    res.message = "Added " + std::to_string(rules.size()) + " rule(s) to " +
+    res.added = added.size();
+    res.message = "Added " + std::to_string(added.size()) + " rule(s) to " +
                   file + ":";
-    for (const auto& rule : rules)
-        res.message += "\n    " + rule;
+    list(added);
+    if (!present.empty()) {
+        res.message += "\nAlready in the profile, so not added again:";
+        list(present);
+    }
     describeSubsumed(res.message, trimmed, deleted);
     return res;
 }
@@ -987,6 +1074,7 @@ EditResult setComplainMode(const std::string& file,
     const char* word = complain ? "complain" : "enforce";
     if (newHeader == header) {
         res.ok = true;
+        res.unchanged = true;
         res.rule = header;
         res.message =
             "Profile '" + profileName + "' is already in " + word + " mode.";

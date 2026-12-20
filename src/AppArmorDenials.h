@@ -44,12 +44,17 @@ std::optional<Denial> denialFromEvent(const audit::Event& event);
 // allow rule) into the same structure, or nullopt if it is not one.
 std::optional<Denial> allowFromEvent(const audit::Event& event);
 
-// How a group relates to the loaded profiles. The first three describe denials,
-// the last two describe allows.
+// How a group relates to the loaded profiles. Unknown applies to both; the
+// next three describe denials, the last two describe allows.
 enum class Correlation {
     Unknown,       // the profile was not found among the loaded profiles
     ExplicitDeny,  // an explicit `deny` rule in the profile matches
     Implicit,      // no rule allowed it (a silent/default denial)
+    // Denied although allow rules in the profile file cover it: the process
+    // that was checked runs an older version of the profile (a task with
+    // no_new_privs keeps it while it runs), or the file was not reloaded.
+    // Adding the rule again does not help.
+    AllowedInFile,
     AllowedByRule, // an explicit allow rule in the profile matches
     ComplainOnly,  // allowed only because the profile is in complain mode
 };
@@ -63,7 +68,7 @@ struct DenialGroup {
     double      firstSeen = 0.0;
     double      lastSeen = 0.0;
     Correlation correlation = Correlation::Unknown;
-    std::string matchedRule;  // raw text of the matching deny rule, if any
+    std::string matchedRule;  // raw text of the matching rule, if any
     std::string profileFile;  // source file of the matched profile (for editing)
 };
 
@@ -71,8 +76,10 @@ struct DenialGroup {
 // Result is sorted by descending count.
 std::vector<DenialGroup> aggregateDenials(const std::vector<Denial>& denials);
 
-// Set each group's correlation/matchedRule against the loaded profiles, looking
-// for matching deny rules (for denial groups).
+// Set each group's correlation/matchedRule against the loaded profiles (for
+// denial groups): a matching deny rule makes it ExplicitDeny; otherwise, when
+// allow rules in the profile cover the whole denied access, AllowedInFile
+// (matchedRule is the first of them); otherwise Implicit.
 void correlate(std::vector<DenialGroup>& groups,
                const std::vector<Profile>& profiles);
 

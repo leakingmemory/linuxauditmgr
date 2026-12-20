@@ -41,20 +41,28 @@ std::optional<std::string> buildPeerRule(const Denial& denial, Decision decision
 
 struct EditResult {
     bool        ok = false;
-    std::string message;   // human-readable success or error description
-    std::string rule;      // the rule that was (or would have been) added
+    std::string message;    // human-readable success or error description
+    std::string rule;       // the rule that was (or would have been) added
+    std::size_t added = 0;  // adding rules: how many were written
+    bool        unchanged = false; // ok, but there was nothing to change: the
+                                   // file was not written
 };
 
 // Insert `rule` into the named profile in `file`, crash-safely. The file is
 // re-parsed to find the profile and to validate the result before replacing.
 // `profileName` is a profile's name or attachment, or a child profile or hat
-// named as the kernel does (parent//child).
+// named as the kernel does (parent//child). When the profile already has the
+// same rule (same qualifiers, same text up to whitespace), nothing is written:
+// ok and `unchanged`, `added` 0, and the message says so.
 EditResult addRuleToProfile(const std::string& file,
                             const std::string& profileName,
                             const std::string& rule);
 
 // Insert several rules, each as addRuleToProfile would, with one crash-safe
-// write: either all of them are added or the file is left unchanged.
+// write: either all of them are added or the file is left unchanged. A rule
+// the profile already has (or that comes twice in `rules`) is skipped and
+// named in the message; `added` counts the others. When none is left to add,
+// the file is not written (`unchanged`).
 EditResult addRulesToProfile(const std::string& file,
                              const std::string& profileName,
                              const std::vector<std::string>& rules);

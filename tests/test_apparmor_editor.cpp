@@ -618,6 +618,7 @@ TEST_CASE("addRulesToProfile adds several rules with one write, or none") {
     auto res = addRulesToProfile(path.string(), "demo",
                                  {"/var/lib/demo/** r,", "capability net_raw,"});
     REQUIRE(res.ok);
+    CHECK(res.added == 2);
     CHECK(res.message.starts_with("Added 2 rule(s) to "));
     const std::string after = slurp(path);
     CHECK(after.find("  /var/lib/demo/** r,\n") != std::string::npos);
@@ -661,4 +662,92 @@ TEST_CASE("profile edits find child profiles and hats by their kernel names") {
     CHECK(profs[0].children[0].rules.size() == 2);
     CHECK(profs[0].children[1].name == "child");
     CHECK(profs[0].children[1].rules.size() == 3);
+}
+
+TEST_CASE("addRuleToProfile does not add a rule the profile already has") {
+    const std::string before = "/opt/zoom/zoom {\n"
+                               "  /opt/zoom/** mr,\n"
+                               "  ptrace (readby) peer=/usr/bin/discord,\n"
+                               "  owner /home/*/.zoom/** rw,\n"
+                               "}\n";
+    auto path = writeTemp("zoom_dup", before);
+
+    // Allow for the logged denial generates exactly the rule that is there.
+    Denial d;
+    d.profile = "/opt/zoom/zoom";
+    d.operation = "ptrace";
+    d.klass = "ptrace";
+    d.target = "/usr/bin/discord";
+    d.requestedMask = "readby";
+    d.deniedMask = "readby";
+    const auto rule = buildRule(d, Decision::Allow);
+    REQUIRE(rule);
+    auto res = addRuleToProfile(path.string(), "/opt/zoom/zoom", *rule);
+    CHECK(res.ok);
+    CHECK(res.unchanged);
+    CHECK(res.added == 0);
+    CHECK(res.message.starts_with(
+        "The rule is already in the profile; nothing was added."));
+    CHECK(slurp(path) == before);
+
+    // Whitespace and a redundant `allow` do not make it another rule.
+    CHECK(addRuleToProfile(path.string(), "/opt/zoom/zoom",
+                           "allow  ptrace (readby)   peer=/usr/bin/discord,")
+              .unchanged);
+    CHECK(addRuleToProfile(path.string(), "/opt/zoom/zoom",
+                           "allow owner /home/*/.zoom/**  rw,")
+              .unchanged);
+    // An exact file rule is not re-added either (it used to be moved).
+    CHECK(addRuleToProfile(path.string(), "/opt/zoom/zoom", "/opt/zoom/** mr,")
+              .unchanged);
+    CHECK(slurp(path) == before);
+
+    // Other qualifiers or another text make it a different rule.
+    for (const char* other : {"audit ptrace (readby) peer=/usr/bin/discord,",
+                              "deny ptrace (readby) peer=/usr/bin/discord,",
+                              "ptrace (read) peer=/usr/bin/discord,",
+                              "/home/*/.zoom/** rw,"}) {
+        res = addRuleToProfile(path.string(), "/opt/zoom/zoom", other);
+        CHECK(res.ok);
+        CHECK_FALSE(res.unchanged);
+        CHECK(res.added == 1);
+    }
+    auto profs = parseText(slurp(path));
+    REQUIRE(profs.size() == 1);
+    CHECK(profs[0].rules.size() == 7);
+
+    std::filesystem::remove_all(path.parent_path());
+}
+
+TEST_CASE("addRulesToProfile skips rules the profile already has") {
+    const std::string before = "profile demo /usr/bin/demo {\n"
+                               "  /etc/x r,\n"
+                               "  capability chown,\n"
+                               "}\n";
+    auto path = writeTemp("multi_dup.profile", before);
+
+    auto res = addRulesToProfile(path.string(), "demo",
+                                 {"capability chown,", "/etc/y r,", "/etc/y r,"});
+    REQUIRE(res.ok);
+    CHECK_FALSE(res.unchanged);
+    CHECK(res.added == 1);
+    CHECK(res.message.starts_with("Added 1 rule(s) to "));
+    CHECK(res.message.find("Already in the profile, so not added again:\n"
+                           "    capability chown,\n    /etc/y r,") !=
+          std::string::npos);
+    const std::string after = slurp(path);
+    auto profs = parseText(after);
+    REQUIRE(profs.size() == 1);
+    CHECK(profs[0].rules.size() == 3);
+
+    // All of them there already: the file is not written.
+    res = addRulesToProfile(path.string(), "demo", {"/etc/x  r,", "capability chown,"});
+    REQUIRE(res.ok);
+    CHECK(res.unchanged);
+    CHECK(res.added == 0);
+    CHECK(res.message.starts_with(
+        "All 2 rules are already in the profile; nothing was added."));
+    CHECK(slurp(path) == after);
+
+    std::filesystem::remove_all(path.parent_path());
 }

@@ -111,7 +111,7 @@ AppArmorEventsPanel::AppArmorEventsPanel(wxWindow* parent, Mode mode,
                    wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
     m_searchCtrl = new wxTextCtrl(this, ID_DenSearch, "", wxDefaultPosition,
                                   wxDefaultSize, wxTE_PROCESS_ENTER);
-    m_searchCtrl->SetHint("profile, operation, path...");
+    m_searchCtrl->SetHint("profile, operation, path, kind...");
     filterRow->Add(m_searchCtrl, 1, wxALIGN_CENTER_VERTICAL);
     sizer->Add(filterRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
 
@@ -126,8 +126,9 @@ AppArmorEventsPanel::AppArmorEventsPanel(wxWindow* parent, Mode mode,
                          wxLIST_FORMAT_LEFT, 300);
     m_list->AppendColumn("Mask", wxLIST_FORMAT_LEFT, 60);
     m_list->AppendColumn("Count", wxLIST_FORMAT_RIGHT, 70);
+    // Wider for denials: "allowed by rule (process runs an older profile)".
     m_list->AppendColumn(allows ? "Kind" : "Kind of denial", wxLIST_FORMAT_LEFT,
-                         150);
+                         allows ? 150 : 300);
     m_list->AppendColumn("Last seen", wxLIST_FORMAT_LEFT, 160);
 
     m_detail = new wxTextCtrl(splitter, wxID_ANY, "", wxDefaultPosition,
@@ -164,13 +165,14 @@ void AppArmorEventsPanel::refresh() {
     m_selected = -1;
 
     // Count by correlation; the meaningful buckets differ per mode.
-    std::size_t a = 0, b = 0, unknown = 0;
+    std::size_t a = 0, b = 0, inFile = 0, unknown = 0;
     for (const auto& g : m_groups) {
         switch (g.correlation) {
         case apparmor::Correlation::ExplicitDeny:
         case apparmor::Correlation::AllowedByRule: ++a; break;
         case apparmor::Correlation::Implicit:
         case apparmor::Correlation::ComplainOnly:  ++b; break;
+        case apparmor::Correlation::AllowedInFile: ++inFile; break;
         case apparmor::Correlation::Unknown:       ++unknown; break;
         }
     }
@@ -189,8 +191,9 @@ void AppArmorEventsPanel::refresh() {
     } else {
         m_summary->SetLabel(wxString::Format(
             "%zu distinct denials  -  %zu explicit deny rule, %zu implicit, "
+            "%zu allowed by rule (process runs an older profile), "
             "%zu profile not loaded",
-            m_groups.size(), a, b, unknown));
+            m_groups.size(), a, b, inFile, unknown));
     }
     m_summary->Wrap(GetClientSize().GetWidth() - 120);
     Layout();
@@ -214,7 +217,9 @@ bool AppArmorEventsPanel::matches(const apparmor::DenialGroup& g) const {
     return toLower(d.profile).find(needle) != std::string::npos ||
            toLower(d.operation).find(needle) != std::string::npos ||
            toLower(d.target).find(needle) != std::string::npos ||
-           toLower(d.comm).find(needle) != std::string::npos;
+           toLower(d.comm).find(needle) != std::string::npos ||
+           std::string(apparmor::correlationName(g.correlation)).find(needle) !=
+               std::string::npos;
 }
 
 void AppArmorEventsPanel::rebuildFilter() {
@@ -247,6 +252,8 @@ bool AppArmorEventsPanel::selectionEditable() const {
     // A rule can be written for an event of a loaded profile in a class we can
     // express: implicit denials (Denials mode) or complain-only allows (Allows
     // mode, where codifying the rule is what makes it survive enforce mode).
+    // Not for a denial the profile file already allows (AllowedInFile): the
+    // rule is there, and adding it again would not help.
     if (m_selected < 0 || static_cast<std::size_t>(m_selected) >= m_groups.size())
         return false;
     const apparmor::DenialGroup& g = m_groups[m_selected];
@@ -277,9 +284,17 @@ void AppArmorEventsPanel::popupActionMenu() {
     } else if (selectionReversible()) {
         menu.Append(ID_DenReverse, "Reverse this deny rule to allow");
     } else {
+        const bool inFile =
+            m_selected >= 0 &&
+            static_cast<std::size_t>(m_selected) < m_groups.size() &&
+            m_groups[m_selected].correlation ==
+                apparmor::Correlation::AllowedInFile;
         wxMenuItem* hint = menu.Append(
             wxID_ANY, m_mode == Mode::Allows
                           ? "Select a complain-mode-only allow to make it a rule"
+                      : inFile
+                          ? "Already allowed by the profile file - restart the "
+                            "program (see details)"
                           : "Select an implicit denial (to allow/deny) or an "
                             "explicit-deny one (to reverse)");
         hint->Enable(false);
@@ -538,6 +553,52 @@ wxString AppArmorEventsPanel::detailFor(const apparmor::DenialGroup& g) const {
                  ") needs the matching rule too. Allow offers to add it there.");
         }
         break;
+    case apparmor::Correlation::AllowedInFile: {
+        const std::string dir = m_profiles ? m_profiles().directory : std::string();
+        const wxString file =
+            dir.empty() || g.profileFile.empty()
+                ? wxString("<profile file>")
+                : wxString::FromUTF8(dir) + "/" + wxString::FromUTF8(g.profileFile);
+        line("The profile file already allows this access, by this rule:");
+        line("    " + wxString::FromUTF8(g.matchedRule));
+        line("");
+        line("The kernel denied it anyway because the process it checked runs an");
+        line("older version of the profile:");
+        line("  - typically a process started before the rule was added that has");
+        line("    no_new_privs set (sandboxed apps such as Chromium/Electron helpers,");
+        line("    JVMs): the kernel does not apply a more-permissive replacement of");
+        line("    its profile to such a process while it runs;");
+        line("  - or the profile was not reloaded into the kernel after the rule was");
+        line("    added.");
+        line("");
+        line("What to do: reload the profile if that was not done,");
+        line("    apparmor_parser -r " + file);
+        line("then restart the program (see Process above). Adding the rule again");
+        line("does not help - it is already there - so Allow is not offered.");
+        line("");
+        line("Denials logged before the rule was added are listed here too:");
+        line("compare Last seen with when the rule was added.");
+        if (!dir.empty() && !apparmor::isLivePolicyDir(dir)) {
+            line("");
+            line("Note: " + wxString::FromUTF8(dir) + " is not the live policy");
+            line("directory (/etc/apparmor.d); the kernel may have loaded a different");
+            line("version of this profile.");
+        }
+        if (d.klass == "ptrace" || d.klass == "signal") {
+            line("");
+            line("Note: " + wxString::FromUTF8(d.klass) +
+                 " is mediated on BOTH ends - the peer profile (" +
+                 wxString::FromUTF8(d.target) + ")");
+            if (const auto peerRule =
+                    apparmor::buildPeerRule(d, apparmor::Decision::Allow)) {
+                line("needs the matching rule too:");
+                line("    " + wxString::FromUTF8(*peerRule));
+            } else {
+                line("needs the matching rule too.");
+            }
+        }
+        break;
+    }
     case apparmor::Correlation::AllowedByRule:
         if (!g.matchedRule.empty()) {
             line("Allowed by this rule in the profile:");

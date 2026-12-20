@@ -72,11 +72,22 @@ and time span, and classifies each against the loaded profiles:
 - **implicit (no allow)** — nothing in the profile allowed the access, so it
   was denied by default. Most logged denials are implicit, because a plain
   `deny` rule is silent (only `audit deny` is logged);
+- **allowed by rule (process runs an older profile)** — the profile *file*
+  already allows the whole access (the allow rule is shown in the detail pane),
+  yet the kernel denied it. The process that was checked runs an older version
+  of the profile: typically one started before the rule was added that has
+  `no_new_privs` set (sandboxed apps such as Chromium/Electron helpers, JVMs),
+  which does not pick up a more-permissive profile while it runs; or the
+  profile was never reloaded (`apparmor_parser -r`). Reload the profile if
+  needed and restart the program; adding the rule again does not help, so no
+  Allow/Deny action is offered. Denials logged before the rule was added show
+  up here too (compare **Last seen**);
 - **profile not loaded** — the denied profile is not in the loaded directory.
 
 Load a log in the Audit Log tab, then open the Denials sub-tab (it refreshes on
 display, or use **Refresh**). Path matching understands AppArmor globs
-(`*`, `**`, `?`, `{a,b}`).
+(`*`, `**`, `?`, `{a,b}`). The filter matches the profile, operation, target,
+process name and kind.
 
 Select a denial and use the **Actions...** menu (or right-click the row) to
 edit the profile's source file, after a confirmation dialog showing the exact
@@ -95,7 +106,9 @@ change and file:
   permissions is deleted. This is done conservatively (same decision / `audit`
   / `owner` qualifier, and only existing rules with a concrete, glob-free path)
   so the effective policy is unchanged — the new, broader rule still covers
-  whatever was trimmed away;
+  whatever was trimmed away. A rule the profile already has (same qualifiers,
+  same text up to whitespace) is not added a second time: the file is left as
+  it is and the result says so;
   For **ptrace** and **signal** denials — which AppArmor mediates on *both*
   ends — allowing in the denial's own profile is not enough: the peer profile
   needs the complementary rule too (the access mode inverted, `read`↔`readby` /
@@ -346,13 +359,15 @@ the permission dialog does, shows the profile and its file, the program's
 reason in a box marked as the program's own words, and the rules, each with a
 checkbox. Double-click a rule (or use **Edit...**) to change it; the edit must
 pass the same checks. **Add selected rules** writes the checked rules into the
-file in one crash-safe step, as Allow does, and reapplies the profile with
-`apparmor_parser -r` when **Reapply profile** is checked (as root).
+file in one crash-safe step, as Allow does (skipping rules the profile already
+has), and reapplies the profile with `apparmor_parser -r` when **Reapply
+profile** is checked (as root).
 **Dismiss**, the default button, drops them, as does closing the window; the
 same caller must then wait 30 seconds before suggesting again. The program
 learns the outcome with `--wait`, or later with `suggestion <id>`:
 `accepted <added> <suggested> reloaded|not-reloaded|reload-failed`,
-`dismissed` or `failed <why>`.
+`dismissed` or `failed <why>`. `<added>` does not count rules that were
+already in the profile.
 
 Exit status: 0 OK, 1 error, 2 refused (or denied, or dismissed), 3 not
 running, 4 timeout, 5 permission required, 6 request or suggestion still

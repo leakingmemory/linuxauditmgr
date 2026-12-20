@@ -290,6 +290,53 @@ const Rule* firstMatchingRule(const Profile& prof, const Denial& d,
     return nullptr;
 }
 
+// For a denial: the first allow rule in `prof` when its allow rules cover the
+// whole denied access, else nullptr. Stricter than firstMatchingRule, because
+// a denial the file only partly allows still needs a rule: every denied file
+// permission must be granted ('a' also by 'w'); a hard link needs an explicit
+// link rule (a file rule cannot pass the link subset check); and a signal rule
+// limited to a signal set does not count, since the group's signals are not
+// known. Other classes are never covered.
+const Rule* allowRuleCovering(const Profile& prof, const Denial& d) {
+    if (d.operation == "link")
+        return isLinkDenial(d) ? matchingLinkRule(prof, d, Decision::Allow)
+                               : nullptr;
+    switch (kindForOperation(d)) {
+    case RuleKind::File: {
+        const std::string perms = normalizeFilePerms(d.deniedMask);
+        if (perms.empty())
+            return nullptr;
+        const Rule* first = nullptr;
+        for (char c : perms) {
+            const Rule* r =
+                firstMatchingRule(prof, d, Decision::Allow, std::string(1, c));
+            if (!r && c == 'a')
+                r = firstMatchingRule(prof, d, Decision::Allow, "w");
+            if (!r)
+                return nullptr;
+            if (!first)
+                first = r;
+        }
+        return first;
+    }
+    case RuleKind::Ptrace:
+        return d.deniedMask.empty()
+                   ? nullptr
+                   : firstMatchingRule(prof, d, Decision::Allow, d.deniedMask);
+    case RuleKind::Signal:
+        if (d.deniedMask.empty())
+            return nullptr;
+        for (const auto& r : prof.rules)
+            if (r.decision == Decision::Allow && r.kind == RuleKind::Signal &&
+                r.target.find("set=") == std::string::npos &&
+                peerRuleMatches(r, d, d.deniedMask))
+                return &r;
+        return nullptr;
+    default:
+        return nullptr;
+    }
+}
+
 } // namespace
 
 const char* correlationName(Correlation c) {
@@ -297,6 +344,8 @@ const char* correlationName(Correlation c) {
     case Correlation::Unknown:       return "profile not loaded";
     case Correlation::ExplicitDeny:  return "explicit deny rule";
     case Correlation::Implicit:      return "implicit (no allow)";
+    case Correlation::AllowedInFile:
+        return "allowed by rule (process runs an older profile)";
     case Correlation::AllowedByRule: return "allowed by rule";
     case Correlation::ComplainOnly:  return "complain-mode only";
     }
@@ -410,6 +459,11 @@ void correlate(std::vector<DenialGroup>& groups,
         if (match) {
             g.correlation = Correlation::ExplicitDeny;
             g.matchedRule = match->raw;
+        } else if (const Rule* allow = allowRuleCovering(*prof, g.sample)) {
+            // The file allows it, yet the kernel denied it: the process ran
+            // an older version of the profile.
+            g.correlation = Correlation::AllowedInFile;
+            g.matchedRule = allow->raw;
         } else {
             g.correlation = Correlation::Implicit;
         }

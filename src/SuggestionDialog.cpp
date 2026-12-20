@@ -226,7 +226,7 @@ void SuggestionDialog::onAdd(wxCommandEvent&) {
         r, file, m_reapply->IsEnabled() && m_reapply->IsChecked(), grants);
     Suggestions::State s;
     s.status = Suggestions::Status::Accepted;
-    s.added = chosen.size();
+    s.added = r.added; // a rule already in the profile is not added again
     s.reload = outcome.reloaded       ? Suggestions::Reload::Done
                : outcome.reloadFailed ? Suggestions::Reload::Failed
                                       : Suggestions::Reload::NotAsked;

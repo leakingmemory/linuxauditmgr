@@ -459,3 +459,145 @@ TEST_CASE("a hard-link denial keeps its link target and matches link rules") {
     CHECK(groups[0].correlation == Correlation::AllowedByRule);
     CHECK(groups[0].matchedRule.starts_with("owner link"));
 }
+
+TEST_CASE("a denial the profile file already allows: process runs an older profile") {
+    // Zoom's helpers, read by Discord's process scanner, keep being denied
+    // although the profile file has the rule: they run an older version of the
+    // profile (no_new_privs tasks keep it while they run).
+    const std::string line =
+        R"(type=AVC msg=audit(1797787405.896:3626537): apparmor="DENIED" )"
+        R"(operation="ptrace" class="ptrace" profile="/opt/zoom/zoom" )"
+        R"(pid=1452028 comm="Utils" requested_mask="readby" )"
+        R"(denied_mask="readby" peer="/usr/bin/discord")";
+    auto d = denialFromEvent(eventFromLine(line));
+    REQUIRE(d.has_value());
+    CHECK(d->target == "/usr/bin/discord");
+
+    auto correlated = [&](const std::string& profileText) {
+        auto profiles = parseText(profileText, "opt.zoom.zoom");
+        std::vector<DenialGroup> groups = aggregateDenials({*d});
+        correlate(groups, profiles);
+        REQUIRE(groups.size() == 1);
+        return groups[0];
+    };
+
+    SECTION("the allow rule in the file is found and named") {
+        auto g = correlated(R"(
+/opt/zoom/zoom {
+  /opt/zoom/** mr,
+  ptrace (readby) peer=/usr/bin/discord,
+}
+)");
+        CHECK(g.correlation == Correlation::AllowedInFile);
+        CHECK(g.matchedRule == "ptrace (readby) peer=/usr/bin/discord");
+        CHECK(g.profileFile == "opt.zoom.zoom");
+        CHECK(std::string(correlationName(g.correlation)) ==
+              "allowed by rule (process runs an older profile)");
+    }
+
+    SECTION("an explicit deny rule still wins") {
+        auto g = correlated(R"(
+/opt/zoom/zoom {
+  ptrace (readby) peer=/usr/bin/discord,
+  audit deny ptrace (readby) peer=/usr/bin/discord,
+}
+)");
+        CHECK(g.correlation == Correlation::ExplicitDeny);
+        CHECK(g.matchedRule == "audit deny ptrace (readby) peer=/usr/bin/discord");
+    }
+
+    SECTION("no allow rule, or one for another mode or peer: implicit") {
+        auto g = correlated(R"(
+/opt/zoom/zoom {
+  ptrace (read) peer=/usr/bin/discord,
+  ptrace (readby) peer=/usr/bin/slack,
+}
+)");
+        CHECK(g.correlation == Correlation::Implicit);
+        CHECK(g.matchedRule.empty());
+    }
+
+    SECTION("an escaped peer label in the rule matches the canonical name") {
+        Denial esc = *d;
+        esc.target = "/home/*/discord";
+        auto profiles = parseText(R"(
+/opt/zoom/zoom {
+  ptrace (readby) peer=/home/\*/discord,
+}
+)");
+        std::vector<DenialGroup> groups = aggregateDenials({esc});
+        correlate(groups, profiles);
+        REQUIRE(groups.size() == 1);
+        CHECK(groups[0].correlation == Correlation::AllowedInFile);
+        CHECK(groups[0].matchedRule == "ptrace (readby) peer=/home/\\*/discord");
+    }
+}
+
+TEST_CASE("allowed-in-file needs the whole denied access covered") {
+    auto profiles = parseText(R"(
+profile app /usr/bin/app {
+  /data/** r,
+  /data/log/** w,
+  owner /home/*/.cache/** rw,
+  signal (receive) set=(term) peer=/usr/bin/other,
+  signal (send) peer=/usr/bin/other,
+}
+/usr/bin/linker {
+  /src/** rw,
+  link /dst/** -> /src/**,
+}
+)",
+                              "app");
+
+    auto mk = [](const char* prof, const char* op, const char* klass,
+                 const char* target, const char* mask, bool owner = false) {
+        DenialGroup g;
+        g.sample.profile = prof;
+        g.sample.operation = op;
+        g.sample.klass = klass;
+        g.sample.target = target;
+        g.sample.requestedMask = mask;
+        g.sample.deniedMask = mask;
+        g.sample.owner = owner;
+        g.count = 1;
+        return g;
+    };
+
+    std::vector<DenialGroup> groups = {
+        mk("/usr/bin/app", "open", "file", "/data/a", "r"),       // [0] covered
+        mk("/usr/bin/app", "open", "file", "/data/a", "rw"),      // [1] w missing
+        mk("/usr/bin/app", "open", "file", "/data/log/x", "rw"),  // [2] r + w rules
+        mk("/usr/bin/app", "open", "file", "/data/log/x", "a"),   // [3] w covers a
+        mk("/usr/bin/app", "open", "file", "/home/u/.cache/f", "r", true),  // [4]
+        mk("/usr/bin/app", "open", "file", "/home/u/.cache/f", "r", false), // [5]
+        mk("/usr/bin/app", "signal", "signal", "/usr/bin/other", "receive"), // [6]
+        mk("/usr/bin/app", "signal", "signal", "/usr/bin/other", "send"),    // [7]
+        mk("/usr/bin/app", "capable", "cap", "", "net_raw"),     // [8] other class
+    };
+    correlate(groups, profiles);
+
+    CHECK(groups[0].correlation == Correlation::AllowedInFile);
+    CHECK(groups[0].matchedRule == "/data/** r");
+    CHECK(groups[1].correlation == Correlation::Implicit);
+    CHECK(groups[2].correlation == Correlation::AllowedInFile);
+    CHECK(groups[3].correlation == Correlation::AllowedInFile);
+    CHECK(groups[3].matchedRule == "/data/log/** w");
+    CHECK(groups[4].correlation == Correlation::AllowedInFile); // owner access
+    CHECK(groups[5].correlation == Correlation::Implicit);      // owner rule only
+    // A signal rule limited to a set may not cover the denied signal.
+    CHECK(groups[6].correlation == Correlation::Implicit);
+    CHECK(groups[7].correlation == Correlation::AllowedInFile);
+    CHECK(groups[8].correlation == Correlation::Implicit);
+
+    // A hard link: file rules for the names do not cover it (the link subset
+    // check), an explicit link rule does.
+    DenialGroup link = mk("/usr/bin/linker", "link", "file", "/src/new", "rw");
+    link.sample.linkTarget = "/src/old";
+    DenialGroup linked = mk("/usr/bin/linker", "link", "file", "/dst/new", "rw");
+    linked.sample.linkTarget = "/src/old";
+    std::vector<DenialGroup> links = {link, linked};
+    correlate(links, profiles);
+    CHECK(links[0].correlation == Correlation::Implicit);
+    CHECK(links[1].correlation == Correlation::AllowedInFile);
+    CHECK(links[1].matchedRule == "link /dst/** -> /src/**");
+}

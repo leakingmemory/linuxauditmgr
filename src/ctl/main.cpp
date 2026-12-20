@@ -381,7 +381,10 @@ Output (the suggestion's state):
           dismissed
           failed <why>
           <added> of the <suggested> rules were added (the user may uncheck
-          some; edited rules count as added). <reload> is "reloaded" (the
+          some; edited rules count as added; a rule the profile already has
+          is not added again and does not count, so 0 means all were there:
+          if the access is still denied, the process runs an older version
+          of the profile and must be restarted). <reload> is "reloaded" (the
           profile was reapplied into the kernel), "not-reloaded" (only the
           file was changed; it takes effect when the profile is reloaded) or
           "reload-failed" (the file was changed, but apparmor_parser -r
