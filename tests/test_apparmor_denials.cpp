@@ -196,6 +196,16 @@ TEST_CASE("globMatch handles stars, double-stars and braces") {
     // '**' crosses '/'.
     CHECK(globMatch("/usr/**", "/usr/a/b/c"));
     CHECK(globMatch("/home/*/.local/**", "/home/sigsegv/.local/share/x"));
+    // As in AppArmor, a star right after '/' needs at least one character
+    // that is not '/': "/dir/**" and "/dir/*" do not match "/dir/" itself.
+    CHECK_FALSE(globMatch("/usr/**", "/usr/"));
+    CHECK_FALSE(globMatch("/usr/*", "/usr/"));
+    CHECK_FALSE(globMatch("/home/**/.git/**", "/home/u/p/.git/"));
+    CHECK(globMatch("/home/**/.git/**", "/home/u/p/.git/objects/"));
+    CHECK(globMatch("/home/**/.git/", "/home/u/p/.git/"));
+    CHECK_FALSE(globMatch("/usr/*/foo", "/usr//foo"));
+    CHECK(globMatch("/usr/lib*", "/usr/lib"));      // not after a '/': may be empty
+    CHECK(globMatch("/usr/lib*/x", "/usr/lib64/x"));
 
     // Brace alternation, including the empty-alternative idiom.
     CHECK(globMatch("/{usr/,}bin/ping", "/usr/bin/ping"));
@@ -600,4 +610,36 @@ profile app /usr/bin/app {
     CHECK(links[0].correlation == Correlation::Implicit);
     CHECK(links[1].correlation == Correlation::AllowedInFile);
     CHECK(links[1].matchedRule == "link /dst/** -> /src/**");
+}
+
+TEST_CASE("a mkdir of a directory is not covered by a rule for what is inside it") {
+    // git creating .git/ itself, under a profile that only has .git/**.
+    const std::string line =
+        R"(type=AVC msg=audit(1797791468.949:3634869): apparmor="DENIED" operation="mkdir" )"
+        R"(class="file" profile="/usr/libexec/git-core/git" )"
+        R"(name="/home/sigsegv/AndroidStudioProjects/ghvisualizerapp/.git/" pid=2728277 )"
+        R"(comm="git" requested_mask="c" denied_mask="c" fsuid=1000 ouid=1000)";
+    auto d = denialFromEvent(eventFromLine(line));
+    REQUIRE(d.has_value());
+    auto inside = parseText(R"(
+/usr/libexec/git-core/git {
+  owner /home/**/.git/** rw,
+}
+)");
+    std::vector<DenialGroup> g = aggregateDenials({*d});
+    correlate(g, inside);
+    REQUIRE(g.size() == 1);
+    CHECK(g[0].correlation == Correlation::Implicit);
+
+    auto itself = parseText(R"(
+/usr/libexec/git-core/git {
+  owner /home/**/.git/** rw,
+  owner /home/**/.git/ w,
+}
+)");
+    g = aggregateDenials({*d});
+    correlate(g, itself);
+    REQUIRE(g.size() == 1);
+    CHECK(g[0].correlation == Correlation::AllowedInFile);
+    CHECK(g[0].matchedRule == "owner /home/**/.git/ w");
 }

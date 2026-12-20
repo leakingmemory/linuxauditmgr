@@ -20,12 +20,23 @@ const audit::Record* findAvc(const audit::Event& ev) {
     return nullptr;
 }
 
-// Wildcard match for a brace-free pattern ('?', '*', '**').
-bool wildMatch(const char* p, const char* t) {
+// Wildcard match for a brace-free pattern ('?', '*', '**'), as AppArmor
+// matches: '*' does not cross '/', '**' does, and either one right after a
+// '/' must match at least one character, which is not a '/' (so "/dir/**"
+// covers what is in /dir/ but not the directory "/dir/" itself, and
+// "/dir/*" does not match "/dir/" or "/dir//x"). `start` is the start of
+// the whole pattern.
+bool wildMatch(const char* start, const char* p, const char* t) {
     while (*p) {
         if (*p == '*') {
             const bool dbl = (p[1] == '*');
             const char* pn = p + (dbl ? 2 : 1);
+            if (p != start && p[-1] == '/') {
+                // At least one character, not a path separator.
+                if (*t == '\0' || *t == '/')
+                    return false;
+                ++t;
+            }
             if (*pn == '\0') {
                 // Trailing star: '**' swallows the rest; '*' must not cross '/'.
                 if (dbl)
@@ -36,7 +47,7 @@ bool wildMatch(const char* p, const char* t) {
                 return true;
             }
             for (const char* tt = t;; ++tt) {
-                if (wildMatch(pn, tt))
+                if (wildMatch(start, pn, tt))
                     return true;
                 if (*tt == '\0')
                     return false;
@@ -356,7 +367,7 @@ bool globMatch(const std::string& pattern, const std::string& text) {
     std::vector<std::string> expanded;
     expandBraces(pattern, expanded);
     for (const auto& pat : expanded)
-        if (wildMatch(pat.c_str(), text.c_str()))
+        if (wildMatch(pat.c_str(), pat.c_str(), text.c_str()))
             return true;
     return false;
 }
