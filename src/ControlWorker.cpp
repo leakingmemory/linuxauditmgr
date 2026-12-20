@@ -257,7 +257,7 @@ int runWorker(int listenFd, int channelFd, const WorkerOptions& options) {
                 continue;
             }
             if (re & POLLIN) {
-                char buf[512];
+                char buf[4096];
                 const ssize_t got = ::read(c.fd, buf, sizeof buf);
                 if (got <= 0) {
                     drop.push_back(id);
@@ -277,13 +277,15 @@ int runWorker(int listenFd, int channelFd, const WorkerOptions& options) {
                     } else if (!forwarded(*p.command)) {
                         c.out += replyLine(true, whoami(c.peer));
                     } else {
-                        const RequestRecord rec =
-                            encodeRequest(Request{id, *p.command, c.peer, p.arg, p.start});
+                        const RequestRecord rec = encodeRequest(
+                            Request{id, *p.command, c.peer, p.arg, p.start, p.text, p.reason});
                         if (::send(channelFd, &rec, sizeof rec, MSG_NOSIGNAL) != sizeof rec)
                             c.out += replyLine(false, "the service is unavailable");
                     }
                 }
-                if (c.in.size() > kMaxLine) {
+                // What is left is the start of the next line; SUGGEST may be
+                // longer than the others.
+                if (c.in.size() > maxLineFor(c.in)) {
                     c.out += replyLine(false, "line too long");
                     c.in.clear();
                     c.closeAfterWrite = true;

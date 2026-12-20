@@ -60,6 +60,7 @@ class ProfileIndex;
 namespace control {
 
 class Permissions;
+class Suggestions;
 
 // The full answers: the defaults, plus REQUEST PROFILES (asks the user
 // through `perms`) and PROFILES (needs a grant; lists `index`).
@@ -85,6 +86,18 @@ class Permissions;
 //
 // `profiles` finds the file that defines a profile; by default
 // findProfileSource(profileDirectory(), name).
+//
+//   SUGGEST <p> <rules> [<reason>]
+//                    -> "OK pending <id>": the rules wait for the user in
+//                       `suggestions` | "ERR no such profile ..." if no file in
+//                       the profile directory defines <p> | "ERR line <n>:
+//                       <why>" (or another reason) if the rules do not pass
+//                       apparmor::checkSuggestedRules | "ERR you already have
+//                       a suggestion waiting ..." and the other refusals of
+//                       Suggestions::submit. Refused suggestions reach nobody.
+//   SUGGESTION <id>  -> suggestionReply() for the caller's suggestion <id> |
+//                       "ERR no such suggestion"
+// Without `suggestions` both answer "ERR suggestions are not available".
 using LoadedSource = std::function<std::optional<std::string>()>;
 struct ProfileText {
     std::string file; // the file that defines the profile
@@ -92,7 +105,8 @@ struct ProfileText {
 };
 using ProfileSource = std::function<std::optional<ProfileText>(const std::string& name)>;
 ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index,
-                                   LoadedSource loaded = {}, ProfileSource profiles = {});
+                                   LoadedSource loaded = {}, ProfileSource profiles = {},
+                                   Suggestions* suggestions = nullptr);
 
 // The profile directory: /etc/apparmor.d, or $LINUXAUDITMGR_APPARMOR_DIR.
 std::string profileDirectory();

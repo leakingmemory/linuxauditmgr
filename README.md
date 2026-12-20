@@ -319,8 +319,44 @@ root-only. It needs its own permission per profile (`request profile
 linuxauditmgr-ctl request profile /opt/bin/claude --wait && linuxauditmgr-ctl profile /opt/bin/claude
 ```
 
-Exit status: 0 OK, 1 error, 2 refused (or denied), 3 not running, 4 timeout,
-5 permission required, 6 request still pending. `--socket PATH` (or `$LINUXAUDITMGR_SOCKET`) picks another socket;
+`suggest <profile>` lets a program (an AI agent, say) suggest rules for a
+profile; you decide which, if any, are added. The rules come one per line on
+standard input (or from `--rules-file`), with an optional `--reason` of at
+most 500 characters. No permission is needed first, since you approve every
+rule:
+
+```sh
+printf '%s\n' 'owner @{HOME}/.cache/foo/** rw,' '/usr/bin/git mrix,' |
+  linuxauditmgr-ctl suggest /opt/bin/claude --reason "cargo build needs these" --wait
+```
+
+Before you see anything, linuxauditmgr checks that a file in
+`/etc/apparmor.d` defines the profile and that every line is exactly one rule
+of a kind a program may suggest: file (with permissions), link, capability,
+network, signal, ptrace, dbus, unix or `set rlimit`, at most 50 rules of at
+most 1024 bytes each. Includes, profiles and hats, `abi`, `alias`, variable
+definitions, `change_profile`, mount rules, anything else, trailing comments
+and braces that would open or close a block are refused (braces inside a path
+or variable, like `/usr/{bin,lib}/foo` or `@{HOME}`, are fine), and the error
+names the line. A caller (user and AppArmor label) may have one suggestion
+waiting, and at most eight wait in all.
+
+The dialog (plus a desktop notification; no time limit) names the caller as
+the permission dialog does, shows the profile and its file, the program's
+reason in a box marked as the program's own words, and the rules, each with a
+checkbox. Double-click a rule (or use **Edit...**) to change it; the edit must
+pass the same checks. **Add selected rules** writes the checked rules into the
+file in one crash-safe step, as Allow does, and reapplies the profile with
+`apparmor_parser -r` when **Reapply profile** is checked (as root).
+**Dismiss**, the default button, drops them, as does closing the window; the
+same caller must then wait 30 seconds before suggesting again. The program
+learns the outcome with `--wait`, or later with `suggestion <id>`:
+`accepted <added> <suggested> reloaded|not-reloaded|reload-failed`,
+`dismissed` or `failed <why>`.
+
+Exit status: 0 OK, 1 error, 2 refused (or denied, or dismissed), 3 not
+running, 4 timeout, 5 permission required, 6 request or suggestion still
+pending. `--socket PATH` (or `$LINUXAUDITMGR_SOCKET`) picks another socket;
 `--json` prints one JSON object. The help is written so an agent can learn the
 tool from `--help` alone.
 

@@ -499,3 +499,166 @@ TEST_CASE("buildRule gives exec allow rules an exec mode, read and mmap") {
     d.deniedMask = "r"; // no exec: unchanged
     CHECK(*buildRule(d, Decision::Allow) == "/usr/bin/tool r,");
 }
+
+TEST_CASE("normalizeRule trims and leaves exactly one trailing comma") {
+    CHECK(normalizeRule("  /etc/foo r,, ") == "/etc/foo r,");
+    CHECK(normalizeRule("/etc/foo r") == "/etc/foo r,");
+    CHECK(normalizeRule(" , ,").empty());
+}
+
+TEST_CASE("checkSuggestedRule accepts one plain rule of the kinds a program may suggest") {
+    for (const char* rule : {
+             "/etc/foo r,",
+             "  /usr/bin/git mrix,  ",
+             "owner @{HOME}/.cache/foo/** rw,",
+             "audit deny /etc/shadow r,",
+             "allow /var/log/foo.log a,",
+             "/usr/{bin,lib}/foo{,.so} mr,",
+             "\"/home/a, b/{x}\" r,",
+             "/home/*/.config/#308732 r,",
+             "/usr/bin/foo Px -> other,",
+             "file,",
+             "owner link /a/** -> /b/**,",
+             "capability net_raw,",
+             "capability,",
+             "network inet stream,",
+             "signal (send receive) set=(term kill) peer=/usr/bin/foo,",
+             "ptrace (read) peer=unconfined,",
+             "dbus send bus=session path=/org/freedesktop/{a,b},",
+             "unix (send receive) type=stream peer=(label=foo),",
+             "set rlimit nofile <= 1024,",
+         }) {
+        INFO(rule);
+        const auto error = checkSuggestedRule(rule);
+        CHECK(error.value_or("") == "");
+    }
+}
+
+TEST_CASE("checkSuggestedRule refuses structure, other kinds and malformed rules") {
+    struct Case {
+        std::string rule;
+        std::string why; // part of the error
+    };
+    const std::vector<Case> cases{
+        {"include <abstractions/base>", "include statements cannot be suggested"},
+        {"#include <abstractions/base>", "include statements cannot be suggested"},
+        {"include if exists <local/foo>,", "include statements cannot be suggested"},
+        {"profile evil /** {", "profiles and hats cannot be suggested"},
+        {"hat foo {", "profiles and hats cannot be suggested"},
+        {"^hat {", "profiles and hats cannot be suggested"},
+        {"deny profile x,", "profiles and hats cannot be suggested"},
+        {"change_profile -> **,", "change_profile rules cannot be suggested"},
+        {"mount,", "mount, umount, remount and pivot_root"},
+        {"umount /mnt/,", "mount, umount, remount and pivot_root"},
+        {"remount /,", "mount, umount, remount and pivot_root"},
+        {"pivot_root,", "mount, umount, remount and pivot_root"},
+        {"abi <abi/3.0>,", "abi statements cannot be suggested"},
+        {"alias /usr/ -> /mnt/usr/,", "alias statements cannot be suggested"},
+        {"@{HOME} = /tmp,", "variable definitions cannot be suggested"},
+        {"@{HOME}+=/tmp,", "variable definitions cannot be suggested"},
+        {"userns,", "not a rule that may be suggested"},
+        {"io_uring,", "not a rule that may be suggested"},
+        {"/etc/foo r", "must end with a comma"},
+        {"/etc/foo r, # why", "must end with a comma"},
+        {"/etc/foo r # why,", "exactly one rule"},
+        {"/etc/foo r, /etc/bar r,", "exactly one rule"},
+        {"deny,", "exactly one rule"},
+        {"/etc/foo r, } profile evil { /** rwx,", "cannot close a block"},
+        {"} /** rwx,", "cannot close a block"},
+        {"/etc/foo {", "cannot open a block"},
+        {"{ /** rwx, }", "cannot open a block"},
+        {"/etc/{foo r,", "unbalanced"},
+        {"\"/etc/foo r,", "unbalanced"},
+        {"/etc/foo,", "a file rule needs its permissions"},
+        {"/etc/foo = ,", "a file rule needs its permissions"},
+        {"/etc/foo\tr,", "printable ASCII"},
+        {"/etc/f\xc3\xb6o r,", "printable ASCII"},
+        {"/" + std::string(1100, 'a') + " r,", "longer than 1024 bytes"},
+        {"signal (send, receive) peer=foo,", "not commas"},
+        {"   ", "empty rule"},
+    };
+    for (const auto& c : cases) {
+        INFO(c.rule);
+        const auto error = checkSuggestedRule(c.rule);
+        REQUIRE(error);
+        CHECK_THAT(*error, Catch::Matchers::ContainsSubstring(c.why));
+    }
+}
+
+TEST_CASE("checkSuggestedRules splits lines, skips comments and names the bad line") {
+    auto r = checkSuggestedRules("# from the build\n\n  /etc/foo r,  \ncapability net_raw,\n");
+    CHECK(r.error.empty());
+    CHECK(r.rules == std::vector<std::string>{"/etc/foo r,", "capability net_raw,"});
+
+    r = checkSuggestedRules("/etc/foo r,\n\n#include <abstractions/base>\n");
+    CHECK(r.error == "line 3: include statements cannot be suggested");
+    CHECK(r.rules.empty());
+    CHECK(checkSuggestedRules("/etc/foo r,\nmount,").error ==
+          "line 2: mount, umount, remount and pivot_root rules cannot be suggested");
+
+    CHECK(checkSuggestedRules("# nothing\n\n").error.starts_with("no rules"));
+    CHECK(checkSuggestedRules("").error.starts_with("no rules"));
+
+    std::string many;
+    for (std::size_t i = 0; i < kMaxSuggestedRules; ++i)
+        many += "/srv/f" + std::to_string(i) + " r,\n";
+    CHECK(checkSuggestedRules(many).rules.size() == kMaxSuggestedRules);
+    many += "/srv/one-too-many r,\n";
+    r = checkSuggestedRules(many);
+    CHECK(r.error == "more than 50 rules; suggest fewer at a time");
+    CHECK(r.rules.empty());
+}
+
+TEST_CASE("addRulesToProfile adds several rules with one write, or none") {
+    const std::string original = "profile demo /usr/bin/demo {\n"
+                                 "  /etc/x r,\n"
+                                 "  /var/lib/demo/a r,\n"
+                                 "}\n";
+    auto path = writeTemp("multi.profile", original);
+    auto res = addRulesToProfile(path.string(), "demo",
+                                 {"/var/lib/demo/** r,", "capability net_raw,"});
+    REQUIRE(res.ok);
+    CHECK(res.message.starts_with("Added 2 rule(s) to "));
+    const std::string after = slurp(path);
+    CHECK(after.find("  /var/lib/demo/** r,\n") != std::string::npos);
+    CHECK(after.find("  capability net_raw,\n") != std::string::npos);
+    CHECK(after.find("/var/lib/demo/a r,") == std::string::npos); // covered: removed
+    auto profs = parseText(after);
+    REQUIRE(profs.size() == 1);
+    CHECK(profs[0].rules.size() == 3);
+
+    // All or none: the profile must exist; nothing to add is an error.
+    res = addRulesToProfile(path.string(), "nope", {"/etc/y r,"});
+    CHECK_FALSE(res.ok);
+    CHECK(res.message.find("not found") != std::string::npos);
+    CHECK(slurp(path) == after);
+    CHECK_FALSE(addRulesToProfile(path.string(), "demo", {}).ok);
+    CHECK(slurp(path) == after);
+}
+
+TEST_CASE("profile edits find child profiles and hats by their kernel names") {
+    auto path = writeTemp("children.profile", "/usr/bin/foo {\n"
+                                              "  /etc/foo r,\n"
+                                              "  ^hat {\n"
+                                              "    /tmp/x rw,\n"
+                                              "  }\n"
+                                              "  profile child {\n"
+                                              "    /tmp/y r,\n"
+                                              "  }\n"
+                                              "}\n");
+    REQUIRE(addRuleToProfile(path.string(), "/usr/bin/foo//hat", "/tmp/z r,").ok);
+    REQUIRE(addRulesToProfile(path.string(), "/usr/bin/foo//child",
+                              {"/tmp/w r,", "capability chown,"})
+                .ok);
+    CHECK_FALSE(addRuleToProfile(path.string(), "/usr/bin/foo//nope", "/x r,").ok);
+    CHECK_FALSE(addRuleToProfile(path.string(), "other//hat", "/x r,").ok);
+
+    auto profs = parseText(slurp(path));
+    REQUIRE(profs.size() == 1);
+    CHECK(profs[0].rules.size() == 1);
+    REQUIRE(profs[0].children.size() == 2);
+    CHECK(profs[0].children[0].name == "^hat");
+    CHECK(profs[0].children[0].rules.size() == 2);
+    CHECK(profs[0].children[1].name == "child");
+    CHECK(profs[0].children[1].rules.size() == 3);
+}

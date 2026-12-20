@@ -29,6 +29,10 @@ public:
     // Called when the audit history is cleared so they stop showing stale hits.
     void refreshEventViews();
 
+    // Re-read the profiles from disk (a file changed outside this tab) and
+    // recompute the views.
+    void profilesChanged();
+
 private:
     void onSubPageChanged(wxBookCtrlEvent&);
 

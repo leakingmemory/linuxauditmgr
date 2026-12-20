@@ -41,6 +41,7 @@ add_library(auditcore STATIC
     src/ControlServer.cpp
     src/ControlClient.cpp
     src/ControlPermissions.cpp
+    src/ControlSuggestions.cpp
     src/ProfileIndex.cpp
 )
 target_include_directories(auditcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -66,6 +67,8 @@ add_executable(linuxauditmgr
     src/RuleHitsPanel.cpp
     src/AppArmorTab.cpp
     src/PermissionDialog.cpp
+    src/ProfileEditUi.cpp
+    src/SuggestionDialog.cpp
 )
 target_link_libraries(linuxauditmgr PRIVATE auditcore ${wxWidgets_LIBRARIES})
 
@@ -141,6 +144,10 @@ if(BUILD_TESTING)
     )
     target_link_libraries(auditmgr_tests PRIVATE auditcore Catch2::Catch2WithMain)
     target_compile_options(auditmgr_tests PRIVATE ${warning_flags})
+    # The control tests also run linuxauditmgr-ctl against a test service.
+    add_dependencies(auditmgr_tests linuxauditmgr-ctl)
+    target_compile_definitions(auditmgr_tests PRIVATE
+        LINUXAUDITMGR_CTL="$<TARGET_FILE:linuxauditmgr-ctl>")
 
     if(LINUXAUDITMGR_ENABLE_PCH)
         target_precompile_headers(auditmgr_tests PRIVATE

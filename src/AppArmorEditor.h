@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstddef>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "AppArmorDenials.h"
 #include "AppArmorParser.h"
@@ -45,9 +47,51 @@ struct EditResult {
 
 // Insert `rule` into the named profile in `file`, crash-safely. The file is
 // re-parsed to find the profile and to validate the result before replacing.
+// `profileName` is a profile's name or attachment, or a child profile or hat
+// named as the kernel does (parent//child).
 EditResult addRuleToProfile(const std::string& file,
                             const std::string& profileName,
                             const std::string& rule);
+
+// Insert several rules, each as addRuleToProfile would, with one crash-safe
+// write: either all of them are added or the file is left unchanged.
+EditResult addRulesToProfile(const std::string& file,
+                             const std::string& profileName,
+                             const std::vector<std::string>& rules);
+
+// Tidy a rule a person typed: trim surrounding whitespace and any trailing
+// commas, then add exactly one trailing comma. Empty if nothing is left.
+std::string normalizeRule(std::string rule);
+
+// --- Rules suggested by other programs (linuxauditmgr-ctl suggest) ---------
+
+inline constexpr std::size_t kMaxSuggestedRules = 50;
+inline constexpr std::size_t kMaxSuggestedRuleLength = 1024;
+
+// Check one rule another program suggests for a profile (and the user may have
+// edited): one line of printable ASCII, at most kMaxSuggestedRuleLength bytes,
+// ending in a comma, that parses as exactly one rule of a kind that may be
+// suggested - file, link, capability, network, signal, ptrace, dbus, unix or
+// set rlimit. Refused: include/#include, profile, hat and ^hat, abi, alias,
+// variable definitions, change_profile, mount/umount/remount/pivot_root,
+// anything else the parser does not know, a file rule without permissions,
+// a trailing comment, two rules on one line, braces that would open or close
+// a block (braces grouping alternatives inside a path or variable, like
+// /usr/{bin,lib}/foo or @{HOME}, are fine), and commas inside parentheses
+// (write "signal (send receive)", which AppArmor accepts too). Returns why it
+// is refused, or nullopt when it may be offered to the user.
+std::optional<std::string> checkSuggestedRule(const std::string& rule);
+
+struct SuggestedRules {
+    std::vector<std::string> rules; // trimmed, in order
+    std::string error;              // set when refused: "line <n>: <why>"
+};
+
+// Split a suggestion's text into rules, one per line, and check each with
+// checkSuggestedRule. Empty lines and comment lines ('#' first, but not
+// "#include") are skipped. Refused unless there are 1 to kMaxSuggestedRules
+// rules and every one passes.
+SuggestedRules checkSuggestedRules(const std::string& text);
 
 // Reverse an explicit deny rule into an allow, crash-safely: find the rule in
 // the named profile whose text matches `denyRuleRaw` (e.g. the matched rule of

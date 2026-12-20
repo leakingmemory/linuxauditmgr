@@ -18,14 +18,52 @@
 namespace apparmor {
 namespace {
 
-const Profile* findProfile(const std::vector<Profile>& profiles,
-                           const std::string& name) {
+const Profile* findProfileExact(const std::vector<Profile>& profiles,
+                                const std::string& name) {
     for (const auto& p : profiles) {
         if (p.name == name || (!p.attachment.empty() && p.attachment == name))
             return &p;
-        if (const Profile* c = findProfile(p.children, name))
+        if (const Profile* c = findProfileExact(p.children, name))
             return c;
     }
+    return nullptr;
+}
+
+// A child profile or hat by its path below `children`: "child" or
+// "child//grandchild" (hats without their '^', as the kernel names them).
+const Profile* findChildPath(const std::vector<Profile>& children,
+                             std::string_view path) {
+    const auto sep = path.find("//");
+    const std::string_view head = path.substr(0, sep);
+    for (const auto& c : children) {
+        std::string_view own = c.name;
+        if (own.starts_with('^'))
+            own.remove_prefix(1);
+        if (own != head)
+            continue;
+        if (sep == std::string_view::npos)
+            return &c;
+        if (const Profile* d = findChildPath(c.children, path.substr(sep + 2)))
+            return d;
+    }
+    return nullptr;
+}
+
+// A profile by name or attachment, at any depth; or a child profile or hat
+// named as the kernel does, parent//child.
+const Profile* findProfile(const std::vector<Profile>& profiles,
+                           const std::string& name) {
+    if (const Profile* p = findProfileExact(profiles, name))
+        return p;
+    const auto sep = name.find("//");
+    if (sep == std::string::npos || sep == 0)
+        return nullptr;
+    const std::string parent = name.substr(0, sep);
+    for (const auto& p : profiles)
+        if (p.name == parent)
+            if (const Profile* c =
+                    findChildPath(p.children, std::string_view(name).substr(sep + 2)))
+                return c;
     return nullptr;
 }
 
@@ -359,33 +397,31 @@ std::optional<std::string> buildPeerRule(const Denial& d, Decision decision) {
     return prefix + kw + " (" + inv + ") peer=" + peerToken(d.profile) + ',';
 }
 
-EditResult addRuleToProfile(const std::string& file,
-                            const std::string& profileName,
-                            const std::string& rule) {
-    EditResult res;
-    res.rule = rule;
+namespace {
 
-    bool ok = false;
-    const std::string original = readFile(file, ok);
-    if (!ok) {
-        res.message = "Cannot read " + file;
-        return res;
-    }
-
+// Insert `rule` into the named profile in `original` (the text of `file`),
+// trimming the permissions it covers from existing rules: the new text, or
+// nullopt with `error` set. Adds to `trimmed` / `deleted` the rules it
+// trimmed / removed.
+std::optional<std::string> insertRule(const std::string& original,
+                                      const std::string& file,
+                                      const std::string& profileName,
+                                      const std::string& rule,
+                                      std::string& error, std::size_t& trimmed,
+                                      std::size_t& deleted) {
     auto profiles = parseText(original, file);
     const Profile* prof = findProfile(profiles, profileName);
     if (!prof) {
-        res.message = "Profile '" + profileName + "' not found in " + file;
-        return res;
+        error = "Profile '" + profileName + "' not found in " + file;
+        return std::nullopt;
     }
     if (prof->bodyEndOffset == 0 || prof->bodyEndOffset >= original.size()) {
-        res.message = "Could not locate the body of profile '" + profileName +
-                      "'";
-        return res;
+        error = "Could not locate the body of profile '" + profileName + "'";
+        return std::nullopt;
     }
 
     std::vector<Edit> edits;
-    std::size_t deleted = 0, trimmed = 0;
+    std::size_t removed = 0, cut = 0;
 
     // Subsume existing file rules the new rule covers: drop the overlapping
     // permissions, removing a rule entirely once nothing is left. Restricted to
@@ -408,11 +444,11 @@ EditResult addRuleToProfile(const std::string& file,
             if (reduced.empty()) {
                 auto [ds, de] = ruleLineRange(original, e);
                 edits.push_back({ds, de, ""});
-                ++deleted;
+                ++removed;
             } else if (auto [ps, pe] = locatePermsToken(original, e);
                        ps != std::string::npos) {
                 edits.push_back({ps, pe, reduced});
-                ++trimmed;
+                ++cut;
             }
         }
     }
@@ -441,27 +477,298 @@ EditResult addRuleToProfile(const std::string& file,
     }
 
     // Validate: the result parses and the rule count matches the delta.
-    const std::size_t expected = prof->rules.size() + 1 - deleted;
+    const std::size_t expected = prof->rules.size() + 1 - removed;
     auto reparsed = parseText(content, file);
     const Profile* after = findProfile(reparsed, profileName);
     if (!after || after->rules.size() != expected) {
-        res.message = "Internal check failed: edited profile did not parse as "
-                      "expected; file left unchanged";
+        error = "Internal check failed: edited profile did not parse as "
+                "expected; file left unchanged";
+        return std::nullopt;
+    }
+    trimmed += cut;
+    deleted += removed;
+    return content;
+}
+
+void describeSubsumed(std::string& message, std::size_t trimmed,
+                      std::size_t deleted) {
+    if (trimmed)
+        message += "\nTrimmed overlapping permissions from " +
+                   std::to_string(trimmed) + " covered rule(s).";
+    if (deleted)
+        message += "\nRemoved " + std::to_string(deleted) +
+                   " now-redundant rule(s).";
+}
+
+} // namespace
+
+EditResult addRuleToProfile(const std::string& file,
+                            const std::string& profileName,
+                            const std::string& rule) {
+    EditResult res;
+    res.rule = rule;
+
+    bool ok = false;
+    const std::string original = readFile(file, ok);
+    if (!ok) {
+        res.message = "Cannot read " + file;
         return res;
     }
 
-    if (!atomicReplace(file, content, res.message))
+    std::size_t trimmed = 0, deleted = 0;
+    const auto content = insertRule(original, file, profileName, rule,
+                                    res.message, trimmed, deleted);
+    if (!content)
+        return res;
+    if (!atomicReplace(file, *content, res.message))
         return res;
 
     res.ok = true;
     res.message = "Added to " + file + ":\n    " + rule;
-    if (trimmed)
-        res.message += "\nTrimmed overlapping permissions from " +
-                       std::to_string(trimmed) + " covered rule(s).";
-    if (deleted)
-        res.message += "\nRemoved " + std::to_string(deleted) +
-                       " now-redundant rule(s).";
+    describeSubsumed(res.message, trimmed, deleted);
     return res;
+}
+
+EditResult addRulesToProfile(const std::string& file,
+                             const std::string& profileName,
+                             const std::vector<std::string>& rules) {
+    EditResult res;
+    for (const auto& r : rules)
+        res.rule += (res.rule.empty() ? "" : "\n") + r;
+    if (rules.empty()) {
+        res.message = "No rules to add";
+        return res;
+    }
+
+    bool ok = false;
+    const std::string original = readFile(file, ok);
+    if (!ok) {
+        res.message = "Cannot read " + file;
+        return res;
+    }
+
+    // Insert them one after the other in memory; write once at the end.
+    std::string content = original;
+    std::size_t trimmed = 0, deleted = 0;
+    for (const auto& rule : rules) {
+        std::string error;
+        auto next = insertRule(content, file, profileName, rule, error, trimmed,
+                               deleted);
+        if (!next) {
+            res.message = error + " (adding " + rule + "); no rule was added";
+            return res;
+        }
+        content = std::move(*next);
+    }
+    if (!atomicReplace(file, content, res.message))
+        return res;
+
+    res.ok = true;
+    res.message = "Added " + std::to_string(rules.size()) + " rule(s) to " +
+                  file + ":";
+    for (const auto& rule : rules)
+        res.message += "\n    " + rule;
+    describeSubsumed(res.message, trimmed, deleted);
+    return res;
+}
+
+std::string normalizeRule(std::string s) {
+    auto isws = [](unsigned char c) { return std::isspace(c) != 0; };
+    while (!s.empty() && (isws(s.back()) || s.back() == ','))
+        s.pop_back();
+    const std::size_t first = s.find_first_not_of(" \t");
+    if (first == std::string::npos)
+        return {};
+    return s.substr(first) + ',';
+}
+
+namespace {
+
+std::string trimSpaces(std::string_view s) {
+    const auto first = s.find_first_not_of(' ');
+    if (first == std::string_view::npos)
+        return {};
+    const auto last = s.find_last_not_of(' ');
+    return std::string(s.substr(first, last - first + 1));
+}
+
+// Braces may group alternatives inside a token (/usr/{bin,lib}/x, @{HOME});
+// one at the start of a token, or one closing what the line did not open,
+// would open or close a block. A comma inside parentheses ("signal (send,
+// receive)") would end the rule for this parser, so the items there must be
+// separated by spaces, which AppArmor accepts as well. Quoted text is skipped.
+// Returns why the line is refused, or nullopt.
+std::optional<std::string> checkGrouping(std::string_view line) {
+    int depth = 0;
+    int parens = 0;
+    bool commaInParens = false;
+    bool quoted = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (quoted) {
+            if (c == '\\')
+                ++i;
+            else if (c == '"')
+                quoted = false;
+            continue;
+        }
+        if (c == '"') {
+            quoted = true;
+        } else if (c == '(') {
+            ++parens;
+        } else if (c == ')') {
+            if (parens > 0 && commaInParens)
+                return std::string("separate the items inside parentheses with "
+                                   "spaces, not commas, e.g. signal (send "
+                                   "receive) peer=foo,");
+            parens = std::max(parens - 1, 0);
+            commaInParens = commaInParens && parens > 0;
+        } else if (c == ',' && parens > 0 && depth == 0) {
+            commaInParens = true;
+        } else if (c == '{') {
+            if (depth == 0 && (i == 0 || line[i - 1] == ' '))
+                return std::string("a rule cannot open a block ('{'); braces may only "
+                                   "group alternatives inside a path or variable, "
+                                   "e.g. /usr/{bin,lib}/foo or @{HOME}");
+            ++depth;
+        } else if (c == '}') {
+            if (depth == 0)
+                return std::string("a rule cannot close a block ('}')");
+            --depth;
+        }
+    }
+    if (depth != 0 || quoted)
+        return std::string("unbalanced braces or quotes");
+    return std::nullopt;
+}
+
+} // namespace
+
+std::optional<std::string> checkSuggestedRule(const std::string& rule) {
+    if (rule.size() > kMaxSuggestedRuleLength)
+        return "longer than " + std::to_string(kMaxSuggestedRuleLength) +
+               " bytes";
+    for (char c : rule)
+        if (c < 0x20 || c > 0x7e)
+            return std::string("only printable ASCII is allowed (no tabs or "
+                               "line breaks; one rule per line)");
+    const std::string text = trimSpaces(rule);
+    if (text.empty())
+        return std::string("empty rule");
+
+    // The first word after the qualifiers says what the statement is.
+    std::istringstream words(text);
+    std::string head;
+    while (words >> head)
+        if (head != "audit" && head != "deny" && head != "allow" &&
+            head != "owner")
+            break;
+    while (!head.empty() && head.back() == ',')
+        head.pop_back(); // "file," "mount,"
+    if (head.starts_with("include") || head.starts_with("#include"))
+        return std::string("include statements cannot be suggested");
+    if (head == "profile" || head == "hat" || head.starts_with('^'))
+        return std::string("profiles and hats cannot be suggested");
+    if (head == "change_profile")
+        return std::string("change_profile rules cannot be suggested");
+    if (head == "mount" || head == "umount" || head == "remount" ||
+        head == "pivot_root")
+        return std::string("mount, umount, remount and pivot_root rules cannot "
+                           "be suggested");
+    if (head == "abi" || head == "alias")
+        return head + " statements cannot be suggested";
+    // "@{NAME} = value" or "@{NAME} += value"
+    if (head.starts_with("@{")) {
+        const auto close = text.find('}');
+        const auto next = close == std::string::npos
+                              ? std::string::npos
+                              : text.find_first_not_of(' ', close + 1);
+        if (next != std::string::npos &&
+            (text[next] == '=' || text.compare(next, 2, "+=") == 0))
+            return std::string("variable definitions cannot be suggested");
+    }
+    if (auto e = checkGrouping(text))
+        return e;
+    if (text.back() != ',')
+        return std::string("a rule must end with a comma (and nothing may "
+                           "follow it, not even a comment)");
+
+    // Exactly one rule, as it would be parsed inside the profile.
+    const auto parsed = parseText("profile __suggested__ {\n" + text + "\n}\n");
+    if (parsed.size() != 1 || !parsed.front().children.empty() ||
+        !parsed.front().includeLines.empty() ||
+        parsed.front().rules.size() != 1)
+        return std::string("must be exactly one rule");
+    const Rule& r = parsed.front().rules.front();
+    if (r.raw != trimSpaces(std::string_view(text).substr(0, text.size() - 1)))
+        return std::string("must be exactly one rule, with nothing after it "
+                           "(a second rule or a comment?)");
+
+    switch (r.kind) {
+    case RuleKind::File:
+        // A path rule needs permissions (the "file" keyword form need not).
+        if (head != "file") {
+            static constexpr std::string_view kPerms = "rwalkmxiuUpPcC";
+            if (r.perms.empty() ||
+                r.perms.find_first_not_of(kPerms) != std::string::npos)
+                return std::string("a file rule needs its permissions after "
+                                   "the path, e.g. /etc/foo r, or "
+                                   "/usr/bin/foo mrix,");
+        }
+        return std::nullopt;
+    case RuleKind::Link:
+    case RuleKind::Capability:
+    case RuleKind::Network:
+    case RuleKind::Signal:
+    case RuleKind::Ptrace:
+    case RuleKind::Dbus:
+    case RuleKind::Unix:
+    case RuleKind::Rlimit:
+        return std::nullopt;
+    case RuleKind::Mount:
+        return std::string("mount, umount, remount and pivot_root rules cannot "
+                           "be suggested");
+    case RuleKind::ChangeProfile:
+        return std::string("change_profile rules cannot be suggested");
+    case RuleKind::Other:
+        break;
+    }
+    return std::string("not a rule that may be suggested (file, link, "
+                       "capability, network, signal, ptrace, dbus, unix or "
+                       "set rlimit)");
+}
+
+SuggestedRules checkSuggestedRules(const std::string& text) {
+    SuggestedRules out;
+    std::size_t lineNo = 0;
+    std::size_t at = 0;
+    while (at <= text.size()) {
+        const auto nl = text.find('\n', at);
+        const std::string_view line =
+            std::string_view(text).substr(at, nl == std::string::npos ? std::string::npos
+                                                                     : nl - at);
+        at = nl == std::string::npos ? text.size() + 1 : nl + 1;
+        ++lineNo;
+        const std::string t = trimSpaces(line);
+        if (t.empty() || (t.starts_with('#') && !t.starts_with("#include")))
+            continue;
+        if (out.rules.size() == kMaxSuggestedRules) {
+            out.rules.clear();
+            out.error = "more than " + std::to_string(kMaxSuggestedRules) +
+                        " rules; suggest fewer at a time";
+            return out;
+        }
+        if (auto e = checkSuggestedRule(std::string(line))) {
+            out.rules.clear();
+            out.error = "line " + std::to_string(lineNo) + ": " + *e;
+            return out;
+        }
+        out.rules.push_back(t);
+    }
+    if (out.rules.empty())
+        out.error = "no rules (one rule per line; empty lines and comments are "
+                    "skipped)";
+    return out;
 }
 
 namespace {

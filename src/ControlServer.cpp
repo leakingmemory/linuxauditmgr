@@ -1,6 +1,8 @@
 #include "ControlServer.h"
+#include "AppArmorEditor.h"
 #include "AppArmorParser.h"
 #include "ControlPermissions.h"
+#include "ControlSuggestions.h"
 #include "ProfileIndex.h"
 
 #include <algorithm>
@@ -139,6 +141,8 @@ Response defaultHandler(const Request& r) {
     case Command::Loaded:
     case Command::RequestProfile:
     case Command::Profile:
+    case Command::Suggest:
+    case Command::Suggestion:
         break;
     }
     return {r.clientId, false, "unsupported command"};
@@ -313,15 +317,16 @@ Response requestState(const Request& r, Permissions::State state) {
 } // namespace
 
 ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIndex& index,
-                                   LoadedSource loaded, ProfileSource profiles) {
+                                   LoadedSource loaded, ProfileSource profiles,
+                                   Suggestions* suggestions) {
     if (!loaded)
         loaded = readLoadedProfiles;
     if (!profiles)
         profiles = [](const std::string& name) {
             return findProfileSource(profileDirectory(), name);
         };
-    return [&perms, &index, loaded = std::move(loaded),
-            profiles = std::move(profiles)](const Request& r) -> Response {
+    return [&perms, &index, loaded = std::move(loaded), profiles = std::move(profiles),
+            suggestions](const Request& r) -> Response {
         switch (r.command) {
         case Command::RequestProfiles:
             return requestState(r, perms.request(r.peer, "profiles"));
@@ -370,6 +375,34 @@ ControlServer::Handler makeHandler(Permissions& perms, const apparmor::ProfileIn
             if (!perms.useForRead(r.peer, "profile:" + r.arg, r.start == 0))
                 return {r.clientId, false, "permission required"};
             return {r.clientId, true, formatProfilePage(*source, r.start)};
+        }
+        case Command::Suggest: {
+            if (!suggestions)
+                return {r.clientId, false, "suggestions are not available"};
+            // Everything is checked before the user sees anything: a profile
+            // a file defines, rules that are one plain rule each, a short
+            // reason (the worker checked its characters and length).
+            const auto source = profiles(r.arg);
+            if (!source)
+                return {r.clientId, false, "no such profile in " + profileDirectory()};
+            auto checked = apparmor::checkSuggestedRules(r.text);
+            if (!checked.error.empty())
+                return {r.clientId, false, checked.error};
+            if (r.reason.size() > kMaxReason)
+                return {r.clientId, false, "the reason is too long"};
+            const auto s = suggestions->submit(r.peer, r.arg, source->file,
+                                               std::move(checked.rules), r.reason);
+            if (s.id == 0)
+                return {r.clientId, false, s.error};
+            return {r.clientId, true, "pending " + std::to_string(s.id)};
+        }
+        case Command::Suggestion: {
+            if (!suggestions)
+                return {r.clientId, false, "suggestions are not available"};
+            const auto state = suggestions->state(r.peer, r.start);
+            if (!state)
+                return {r.clientId, false, "no such suggestion"};
+            return suggestionReply(r.clientId, *state);
         }
         default:
             return defaultHandler(r);

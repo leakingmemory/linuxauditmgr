@@ -202,6 +202,11 @@ void MainFrame::setProfileIndex(apparmor::ProfileIndex* index) {
     }
 }
 
+void MainFrame::profilesChanged() {
+    if (m_apparmor)
+        m_apparmor->profilesChanged();
+}
+
 MainFrame::~MainFrame() {
     m_tailer.stop();
 }

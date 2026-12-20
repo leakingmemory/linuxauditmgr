@@ -55,6 +55,12 @@ void AppArmorTab::refreshEventViews() {
         m_ruleHits->refresh();
 }
 
+void AppArmorTab::profilesChanged() {
+    if (m_profiles)
+        m_profiles->reload();
+    refreshEventViews();
+}
+
 void AppArmorTab::onSubPageChanged(wxBookCtrlEvent& evt) {
     // Recompute a sub-tab when it is brought to the front, so it reflects the
     // latest audit log and loaded profiles.

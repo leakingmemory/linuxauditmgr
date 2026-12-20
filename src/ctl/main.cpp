@@ -4,13 +4,19 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <optional>
 #include <thread>
 #include <cstdlib>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <unistd.h>
 
 #include "ControlClient.h"
 #include "ControlProtocol.h"
@@ -63,6 +69,14 @@ Commands:
   profile <profile>
             Print the profile file that defines a profile (from
             /etc/apparmor.d). Needs that profile's permission first.
+  suggest <profile>
+            Suggest rules to add to a profile (one per line, on standard
+            input or from --rules-file, with an optional --reason). The user
+            adds some or all of them, or dismisses them, in a dialog in
+            linuxauditmgr; --wait waits for the answer. Needs no permission.
+  suggestion <id>
+            The state of a suggestion you made: pending, accepted, dismissed
+            or failed.
 
 Permissions: some commands need the user's approval. Run
 `linuxauditmgr-ctl request <what> --wait`, then the command (`request
@@ -77,8 +91,9 @@ Options:
                     or $LINUXAUDITMGR_SOCKET). A path starting with '@' is a
                     socket in the abstract namespace.
   --timeout SECONDS How long to wait for the reply (default 5). With
-                    `request --wait`: how long to wait for the user's answer
-                    overall (default: no limit).
+                    `request --wait`, `suggest --wait` or `suggestion --wait`:
+                    how long to wait for the user's answer overall (default:
+                    no limit).
   --json            Print the result as one JSON object instead of text.
   -h, --help        Help for the tool, or for a command after its name.
   -V, --version     Print this tool's version.
@@ -87,12 +102,14 @@ Exit status:
   0  OK: the command succeeded.
   1  Error: bad usage, no permission on the socket, I/O errors, a malformed
      reply.
-  2  Refused: linuxauditmgr answered, but refused the request (ERR ...).
+  2  Refused: linuxauditmgr answered, but refused the request (ERR ...);
+     also: the user denied the permission, or dismissed the suggestion.
   3  Not running: no linuxauditmgr serves the socket. It only opens the socket
      when running as root, not from a snap.
   4  Timeout: no reply in time.
   5  Permission required: run `linuxauditmgr-ctl request <what>` first.
-  6  Pending: the user has not answered the permission request yet.
+  6  Pending: the user has not answered the permission request or the
+     suggestion yet.
 Errors and refusals are explained on standard error.
 
 Run `linuxauditmgr-ctl help <command>` for a command's details, or
@@ -304,6 +321,114 @@ Example:
     linuxauditmgr-ctl profile /opt/bin/claude
 )HELP";
 
+constexpr std::string_view kSuggest = R"HELP(linuxauditmgr-ctl suggest: suggest AppArmor rules for the user to add
+
+Usage:
+  linuxauditmgr-ctl [--socket PATH] [--timeout SECONDS] [--json] suggest <profile>
+                    [--rules-file FILE] [--reason TEXT] [--wait]
+
+Suggests rules to add to AppArmor profile <profile>. linuxauditmgr shows the
+user a dialog (and a desktop notification) naming you by uid, pid and AppArmor
+label, as the kernel reports them, with the profile, its file, your reason
+(marked as your own words) and the rules. The user may uncheck or edit rules,
+then adds the checked ones to the profile file (and, when linuxauditmgr runs
+as root and the user leaves "Reapply" checked, reloads the profile into the
+kernel), or dismisses the suggestion. There is no time limit: the user may be
+away. No permission is needed first: the user approves every rule.
+
+<profile> is a profile name as `loaded` prints it, e.g. /opt/bin/claude; a
+child profile or hat is named parent//child. A file in /etc/apparmor.d must
+define it (otherwise the suggestion is refused without asking: exit 2).
+
+The rules: one per line, read from FILE (--rules-file) or standard input,
+written as in a profile and each ending with a comma, e.g.
+  owner @{HOME}/.cache/foo/** rw,
+  /usr/bin/git mrix,
+  network inet stream,
+At most 50 rules, each at most 1024 bytes, together at most 15360 bytes;
+printable ASCII only (tabs become spaces). Empty lines and lines starting with
+'#' are skipped. Write a rule that would span several lines on one line.
+Allowed: file rules (with their permissions), link, capability, network,
+signal, ptrace, dbus, unix and set rlimit rules, with the audit, deny, allow
+and owner qualifiers. Refused: include/#include, profile, hat and ^hat, abi,
+alias, variable definitions, change_profile, mount, umount, remount,
+pivot_root, any other statement, a comment after a rule, two rules on one
+line, braces that open or close a block (braces grouping alternatives inside
+a path or variable, like /usr/{bin,lib}/foo or @{HOME}, are fine), and commas
+inside parentheses: write `signal (send receive) peer=foo,` rather than
+`signal (send, receive) peer=foo,` (AppArmor accepts both). If any rule is
+refused, nothing reaches the user, and the error names the line ("line 3:
+..."). Accepted rules are added as linuxauditmgr's own Allow adds them: an
+added file rule absorbs the permissions of narrower rules it covers.
+
+  --rules-file FILE  Read the rules from FILE instead of standard input.
+  --reason TEXT      Why you suggest them, shown to the user as your own words
+                     (at most 500 bytes, printable ASCII). Say what failed and
+                     why the rules are needed; the user decides on that.
+  --wait             Wait until the user answers (checks once a second).
+                     Without it, the command prints "pending <id>" at once;
+                     check later with `linuxauditmgr-ctl suggestion <id>`.
+  --timeout          With --wait: give up waiting after this many seconds
+                     (default: never). The suggestion stays open.
+
+You may have one suggestion waiting at a time (per user and AppArmor label;
+see `whoami`). After the user dismisses one, new ones are refused for 30
+seconds.
+
+Output (the suggestion's state):
+  text:   pending <id>
+          accepted <added> <suggested> <reload>
+          dismissed
+          failed <why>
+          <added> of the <suggested> rules were added (the user may uncheck
+          some; edited rules count as added). <reload> is "reloaded" (the
+          profile was reapplied into the kernel), "not-reloaded" (only the
+          file was changed; it takes effect when the profile is reloaded) or
+          "reload-failed" (the file was changed, but apparmor_parser -r
+          failed). "failed" means nothing was added, e.g. the file could not
+          be written.
+  --json: {"command": "suggest", "profile": "<profile>", "status": "ok",
+           "id": 7, "state": "accepted", "added": 2, "suggested": 3,
+           "reload": "reloaded"}
+          state: pending, accepted, dismissed or failed; "error" says why
+          with failed (then "status" is "refused") and with every refusal or
+          error (then there may be no "id" or "state").
+
+Exit status: 0 accepted, 6 pending (without --wait), 2 dismissed, failed or
+refused (a rule did not pass the checks, no file defines the profile, you
+already have a suggestion waiting, ...), 4 gave up waiting (--wait with
+--timeout; prints "pending <id>"), 3 not running, 1 other errors.
+
+Examples:
+  printf '%s\n' 'owner @{HOME}/.cache/foo/** rw,' '/usr/bin/git mrix,' |
+    linuxauditmgr-ctl suggest /opt/bin/claude --reason "cargo build needs these" --wait
+  linuxauditmgr-ctl suggest /opt/bin/claude --rules-file rules.txt --json
+)HELP";
+
+constexpr std::string_view kSuggestion = R"HELP(linuxauditmgr-ctl suggestion: the state of a suggestion
+
+Usage:
+  linuxauditmgr-ctl [--socket PATH] [--timeout SECONDS] [--json] suggestion <id> [--wait]
+
+Prints the state of suggestion <id>, the number `suggest` printed ("pending
+<id>"). Only your own suggestions (same user and AppArmor label) can be looked
+up. linuxauditmgr forgets them when it exits, and keeps at most the last 256
+answered ones.
+
+  --wait     Wait until the user answers (checks once a second).
+  --timeout  With --wait: give up waiting after this many seconds (default:
+             never).
+
+Output: as for `suggest` (see `linuxauditmgr-ctl help suggest`); with --json,
+"command" is "suggestion" and there is no "profile".
+
+Exit status: 0 accepted, 6 pending, 2 dismissed, failed or refused (e.g. no
+such suggestion), 4 gave up waiting, 3 not running, 1 other errors.
+
+Example:
+  linuxauditmgr-ctl suggestion 7 --wait --json
+)HELP";
+
 struct Command {
     std::string_view name;
     std::string_view request; // the line sent to the service
@@ -318,6 +443,8 @@ constexpr Command kCommands[] = {
     {"logs", "LOGS", kLogs},
     {"loaded", "LOADED", kLoaded},
     {"profile", "PROFILE", kProfile},
+    {"suggest", "SUGGEST", kSuggest},
+    {"suggestion", "SUGGESTION", kSuggestion},
 };
 
 // Permissions `request` can ask for: the argument and the request line.
@@ -647,6 +774,218 @@ int readLoaded(const std::string& socketPath, double timeoutSecs, bool json) {
     return kOk;
 }
 
+// The state of a suggestion, from a SUGGESTION reply.
+struct SuggestionState {
+    std::string state; // pending, accepted, dismissed or failed
+    std::size_t added = 0;
+    std::size_t suggested = 0;
+    std::string reload; // accepted: reloaded, not-reloaded or reload-failed
+    std::string error;  // failed: why
+};
+
+std::optional<SuggestionState> parseSuggestionState(const control::ClientResult& r) {
+    using Status = control::ClientResult::Status;
+    SuggestionState s;
+    if (r.status == Status::Ok && (r.text == "pending" || r.text == "dismissed")) {
+        s.state = r.text;
+        return s;
+    }
+    if (r.status == Status::Ok && r.text.starts_with("accepted ")) {
+        // "accepted <added> <suggested> <reload>"
+        std::istringstream in(r.text.substr(9));
+        if (!(in >> s.added >> s.suggested >> s.reload) || !in.eof())
+            return std::nullopt;
+        s.state = "accepted";
+        return s;
+    }
+    if (r.status == Status::Refused && r.text.starts_with("failed ")) {
+        s.state = "failed";
+        s.error = r.text.substr(7);
+        return s;
+    }
+    return std::nullopt;
+}
+
+// `suggest` and `suggestion`: send `first` (SUGGEST ... or SUGGESTION <id>);
+// with --wait, ask SUGGESTION <id> once a second until the user has answered;
+// print the state. `id` is the suggestion's id for `suggestion`, 0 for
+// `suggest` (the reply gives it).
+int runSuggestion(const std::string& socketPath, std::string_view command,
+                  const std::string& profile, const std::string& first, std::uint32_t id,
+                  double timeoutSecs, bool timeoutSet, bool wait, bool json) {
+    using Status = control::ClientResult::Status;
+    using Clock = std::chrono::steady_clock;
+    const auto timeout = std::chrono::milliseconds(static_cast<long long>(timeoutSecs * 1000));
+    // One reply waits at most 5 s; with --wait, --timeout bounds the whole
+    // wait instead.
+    const auto perReply = wait ? std::chrono::milliseconds(5000) : timeout;
+    const auto deadline = Clock::now() + timeout;
+
+    // The common start of a JSON object.
+    auto head = [&](const char* status) {
+        std::string out = "{\"command\": " + jsonString(command);
+        if (command == "suggest")
+            out += ", \"profile\": " + jsonString(profile);
+        out += ", \"status\": " + jsonString(status);
+        if (id != 0)
+            out += ", \"id\": " + std::to_string(id);
+        return out;
+    };
+    // Anything that is not a state: a refusal or an error.
+    auto failure = [&](const control::ClientResult& r) {
+        int code = kError;
+        const char* status = "error";
+        switch (r.status) {
+        case Status::Refused: code = kRefused; status = "refused"; break;
+        case Status::NotRunning: code = kNotRunning; status = "not-running"; break;
+        case Status::Timeout: code = kTimeout; status = "timeout"; break;
+        case Status::Ok: status = "error"; break; // a reply that is not a state
+        case Status::Failed: break;
+        }
+        const std::string text = r.status == Status::Ok ? "malformed reply: " + r.text : r.text;
+        if (json)
+            std::printf("%s, \"error\": %s}\n", head(status).c_str(), jsonString(text).c_str());
+        else
+            std::fprintf(stderr, "linuxauditmgr-ctl: %s%s\n",
+                         code == kRefused ? "linuxauditmgr refused the request: " : "",
+                         text.c_str());
+        return code;
+    };
+
+    control::ClientResult r = control::request(socketPath, first, perReply);
+    std::optional<SuggestionState> state;
+    if (command == "suggest") {
+        // "pending <id>"
+        if (r.status != Status::Ok || !r.text.starts_with("pending "))
+            return failure(r);
+        const std::string n = r.text.substr(8);
+        if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos)
+            return failure(r);
+        id = static_cast<std::uint32_t>(std::stoul(n));
+        state.emplace();
+        state->state = "pending";
+    } else {
+        state = parseSuggestionState(r);
+        if (!state)
+            return failure(r);
+    }
+
+    bool told = false;
+    while (wait && state->state == "pending") {
+        if (timeoutSet && Clock::now() >= deadline) {
+            const std::string msg = "the user has not answered suggestion " + std::to_string(id) +
+                                    " yet; check later with `linuxauditmgr-ctl suggestion " +
+                                    std::to_string(id) + "`";
+            if (json) {
+                std::printf("%s, \"state\": \"pending\", \"error\": %s}\n",
+                            head("timeout").c_str(), jsonString(msg).c_str());
+            } else {
+                std::printf("pending %u\n", id);
+                std::fprintf(stderr, "linuxauditmgr-ctl: %s\n", msg.c_str());
+            }
+            return kTimeout;
+        }
+        if (!told && !json) {
+            std::fprintf(stderr, "linuxauditmgr-ctl: waiting for the user to accept or dismiss "
+                                 "suggestion %u in linuxauditmgr...\n",
+                         id);
+            told = true;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        r = control::request(socketPath, "SUGGESTION " + std::to_string(id), perReply);
+        state = parseSuggestionState(r);
+        if (!state)
+            return failure(r);
+    }
+
+    int code = kOk;
+    if (state->state == "pending")
+        code = kPending;
+    else if (state->state == "dismissed" || state->state == "failed")
+        code = kRefused;
+    if (json) {
+        std::string out = head(state->state == "failed" ? "refused" : "ok");
+        out += ", \"state\": " + jsonString(state->state);
+        if (state->state == "accepted")
+            out += ", \"added\": " + std::to_string(state->added) +
+                   ", \"suggested\": " + std::to_string(state->suggested) +
+                   ", \"reload\": " + jsonString(state->reload);
+        if (state->state == "failed")
+            out += ", \"error\": " + jsonString(state->error);
+        out += "}\n";
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        return code;
+    }
+    if (state->state == "pending") {
+        std::printf("pending %u\n", id);
+        if (command == "suggest")
+            std::fprintf(stderr,
+                         "linuxauditmgr-ctl: the user has not answered yet; check with "
+                         "`linuxauditmgr-ctl suggestion %u` (add --wait to wait)\n",
+                         id);
+    } else if (state->state == "accepted") {
+        std::printf("accepted %zu %zu %s\n", state->added, state->suggested,
+                    state->reload.c_str());
+    } else if (state->state == "failed") {
+        std::printf("failed %s\n", state->error.c_str());
+    } else {
+        std::printf("%s\n", state->state.c_str());
+    }
+    return code;
+}
+
+// The rules for `suggest`, from `path` or standard input (empty path): tabs
+// become spaces, carriage returns go, trailing blank lines are dropped.
+// Empty with `error` set when they cannot be sent.
+std::string readSuggestedRules(const std::string& path, std::string& error) {
+    std::string raw;
+    if (!path.empty()) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            error = "cannot read the rules file " + path;
+            return {};
+        }
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        raw = ss.str();
+    } else {
+        if (::isatty(STDIN_FILENO))
+            std::fprintf(stderr, "linuxauditmgr-ctl: reading the rules from standard input, "
+                                 "one per line; end with Ctrl-D\n");
+        std::ostringstream ss;
+        ss << std::cin.rdbuf();
+        raw = ss.str();
+    }
+    std::string rules;
+    std::size_t line = 1;
+    for (char c : raw) {
+        if (c == '\r')
+            continue;
+        if (c == '\t')
+            c = ' ';
+        if (c == '\n')
+            ++line;
+        else if (c < 0x20 || c > 0x7e) {
+            error = "the rules must be printable ASCII; line " + std::to_string(line) +
+                    " has another character";
+            return {};
+        }
+        rules += c;
+    }
+    while (!rules.empty() && (rules.back() == '\n' || rules.back() == ' '))
+        rules.pop_back();
+    if (rules.find_first_not_of(" \n") == std::string::npos) {
+        error = "no rules given (one per line, on standard input or in --rules-file)";
+        return {};
+    }
+    if (rules.size() > control::kMaxSuggestText) {
+        error = "the rules are longer than " + std::to_string(control::kMaxSuggestText) +
+                " bytes; suggest fewer at a time";
+        return {};
+    }
+    return rules;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -659,15 +998,21 @@ int main(int argc, char** argv) {
     bool help = false;
     bool wait = false;
     bool timeoutSet = false;
+    std::optional<std::string> rulesFile; // suggest --rules-file
+    std::optional<std::string> reason;    // suggest --reason
     std::vector<std::string_view> words;
 
     // The command, if any, so usage errors can point at its help page.
     std::string_view page;
-    for (auto a : args)
-        if (find(a)) {
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const auto a = args[i];
+        if (a == "--socket" || a == "--timeout" || a == "--rules-file" || a == "--reason") {
+            ++i; // its value
+        } else if (find(a)) {
             page = a;
             break;
         }
+    }
 
     for (std::size_t i = 0; i < args.size(); ++i) {
         const auto a = args[i];
@@ -703,6 +1048,16 @@ int main(int argc, char** argv) {
                 return usage("--timeout is a number of seconds (more than 0, at most 3600), "
                              "not \"" + s + "\"",
                              page);
+        } else if (a == "--rules-file") {
+            const auto* v = value(a);
+            if (!v || v->empty())
+                return usage("--rules-file needs a file name", page);
+            rulesFile = std::string(*v);
+        } else if (a == "--reason") {
+            const auto* v = value(a);
+            if (!v)
+                return usage("--reason needs the text", page);
+            reason = std::string(*v);
         } else if (a.starts_with("-")) {
             return usage("unknown option " + std::string(a), page);
         } else {
@@ -742,6 +1097,12 @@ int main(int argc, char** argv) {
                      std::string(words[0]).c_str(), commandList().c_str());
         return kError;
     }
+    if ((rulesFile || reason) && cmd->name != "suggest")
+        return usage(std::string(rulesFile ? "--rules-file" : "--reason") +
+                         " is only for `suggest`",
+                     cmd->name);
+    if (wait && cmd->name != "request" && cmd->name != "suggest" && cmd->name != "suggestion")
+        return usage("--wait is only for `request`, `suggest` and `suggestion`", cmd->name);
     // `request` takes the permission's name; nothing else takes arguments.
     std::string requestLine(cmd->request);
     std::string_view permission;
@@ -784,26 +1145,52 @@ int main(int argc, char** argv) {
     } else if (cmd->name == "logs") {
         if (auto err = takeProfile(1); !err.empty())
             return usage("logs " + err, cmd->name);
-        if (wait)
-            return usage("--wait is only for `request`", cmd->name);
         return readLogs(socketPath, profile, timeoutSecs, json);
     } else if (cmd->name == "profile") {
         if (auto err = takeProfile(1); !err.empty())
             return usage("profile " + err, cmd->name);
-        if (wait)
-            return usage("--wait is only for `request`", cmd->name);
         return readProfile(socketPath, profile, timeoutSecs, json);
     } else if (cmd->name == "loaded") {
         if (words.size() > 1)
             return usage("unexpected argument \"" + std::string(words[1]) + "\"", cmd->name);
-        if (wait)
-            return usage("--wait is only for `request`", cmd->name);
         return readLoaded(socketPath, timeoutSecs, json);
+    } else if (cmd->name == "suggest") {
+        if (auto err = takeProfile(1); !err.empty())
+            return usage("suggest " + err, cmd->name);
+        std::string error;
+        const std::string rules = readSuggestedRules(rulesFile.value_or(""), error);
+        if (!error.empty())
+            return usage(error, cmd->name);
+        const std::string why = reason.value_or("");
+        if (why.size() > control::kMaxReason)
+            return usage("the reason is longer than " + std::to_string(control::kMaxReason) +
+                             " bytes",
+                         cmd->name);
+        for (char c : why)
+            if (c < 0x20 || c > 0x7e)
+                return usage("the reason must be printable ASCII (one line)", cmd->name);
+        std::string line = "SUGGEST " + control::hexEncode(profile) + " " +
+                           control::hexEncode(rules);
+        if (!why.empty())
+            line += " " + control::hexEncode(why);
+        return runSuggestion(socketPath, cmd->name, profile, line, 0, timeoutSecs, timeoutSet,
+                             wait, json);
+    } else if (cmd->name == "suggestion") {
+        if (words.size() < 2)
+            return usage("suggestion needs the id `suggest` printed", cmd->name);
+        if (words.size() > 2)
+            return usage("unexpected argument \"" + std::string(words[2]) + "\"", cmd->name);
+        const std::string n(words[1]);
+        if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos ||
+            std::stoul(n) == 0)
+            return usage("the id is the number `suggest` printed, not \"" + n + "\"",
+                         cmd->name);
+        const auto id = static_cast<std::uint32_t>(std::stoul(n));
+        return runSuggestion(socketPath, cmd->name, {}, "SUGGESTION " + n, id, timeoutSecs,
+                             timeoutSet, wait, json);
     } else {
         if (words.size() > 1)
             return usage("unexpected argument \"" + std::string(words[1]) + "\"", cmd->name);
-        if (wait)
-            return usage("--wait is only for `request`", cmd->name);
     }
 
     using Status = control::ClientResult::Status;

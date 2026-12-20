@@ -10,6 +10,7 @@
 #include <wx/textdlg.h>
 
 #include "AppArmorEditor.h"
+#include "ProfileEditUi.h"
 
 namespace {
 enum {
@@ -36,18 +37,6 @@ std::string toLower(std::string s) {
     return s;
 }
 
-// Trim surrounding whitespace and any trailing commas, then re-add exactly one
-// trailing comma so an edited rule stays well-formed.
-std::string normalizeRule(std::string s) {
-    auto isws = [](unsigned char c) { return std::isspace(c) != 0; };
-    while (!s.empty() && (isws(s.back()) || s.back() == ','))
-        s.pop_back();
-    const std::size_t first = s.find_first_not_of(" \t");
-    if (first == std::string::npos)
-        return {};
-    return s.substr(first) + ',';
-}
-
 wxString formatTime(double epoch) {
     if (epoch <= 0.0)
         return "";
@@ -59,63 +48,6 @@ wxString formatTime(double epoch) {
     return wxString::FromUTF8(buf);
 }
 
-// A heads-up shown in confirmation prompts when the loaded profiles directory
-// is not the live kernel policy (/etc/apparmor.d). Empty when it is live.
-wxString nonLiveDirWarning(const std::string& dir) {
-    if (apparmor::isLivePolicyDir(dir))
-        return {};
-    return "NOTE: " + wxString::FromUTF8(dir) +
-           " is not the live policy directory (/etc/apparmor.d). This edit will "
-           "NOT affect the running kernel until the file is copied there and "
-           "reloaded.\n\n";
-}
-
-// Confirmation dialog for adding a rule: an editable rule field plus, for file
-// rules, an "Owner only" checkbox that flips the `owner` qualifier in place so
-// the user can choose between matching only their own files and any user's.
-class RuleEditDialog : public wxDialog {
-public:
-    RuleEditDialog(wxWindow* parent, const wxString& prompt,
-                   const wxString& rule, bool showOwner, bool ownerInitial)
-        : wxDialog(parent, wxID_ANY, "Confirm AppArmor edit", wxDefaultPosition,
-                   wxSize(720, -1)) {
-        auto* sizer = new wxBoxSizer(wxVERTICAL);
-        sizer->Add(new wxStaticText(this, wxID_ANY, prompt), 0,
-                   wxALL | wxEXPAND, 12);
-
-        m_text = new wxTextCtrl(this, wxID_ANY, rule);
-        sizer->Add(m_text, 0, wxLEFT | wxRIGHT | wxEXPAND, 12);
-
-        if (showOwner) {
-            m_owner = new wxCheckBox(
-                this, wxID_ANY,
-                "Owner only - match only when the file is owned by the user "
-                "running the program (otherwise it applies to any user)");
-            m_owner->SetValue(ownerInitial);
-            m_owner->Bind(wxEVT_CHECKBOX, &RuleEditDialog::onOwnerToggled, this);
-            sizer->Add(m_owner, 0, wxALL, 12);
-        }
-
-        if (auto* btns = CreateButtonSizer(wxOK | wxCANCEL))
-            sizer->Add(btns, 0, wxALL | wxEXPAND, 12);
-
-        SetSizerAndFit(sizer);
-        CentreOnParent();
-        m_text->SetInsertionPointEnd();
-        m_text->SetFocus();
-    }
-
-    wxString rule() const { return m_text->GetValue(); }
-
-private:
-    void onOwnerToggled(wxCommandEvent&) {
-        m_text->ChangeValue(wxString::FromUTF8(apparmor::setOwnerQualifier(
-            m_text->GetValue().ToStdString(), m_owner->GetValue())));
-    }
-
-    wxTextCtrl* m_text  = nullptr;
-    wxCheckBox* m_owner = nullptr;
-};
 } // namespace
 
 class AppArmorEventsPanel::DenialList : public wxListCtrl {
@@ -163,19 +95,7 @@ AppArmorEventsPanel::AppArmorEventsPanel(wxWindow* parent, Mode mode,
                : "AppArmor denials from the loaded audit log. Load a log in the "
                  "Audit Log tab, then Refresh.");
     topRow->Add(m_summary, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
-    // Reapply the edited profile into the kernel after writing. Only possible
-    // as root (apparmor_parser needs privilege), so disable it otherwise.
-    const bool root = apparmor::canReloadProfiles();
-    m_reapplyChk = new wxCheckBox(
-        this, wxID_ANY,
-        root ? "Reapply profile (apparmor_parser -r)"
-             : "Reapply profile (needs root)");
-    m_reapplyChk->SetValue(root);
-    m_reapplyChk->Enable(root);
-    m_reapplyChk->SetToolTip(
-        root ? "After writing the rule, reload the profile into the kernel so "
-               "the change takes effect immediately."
-             : "Run the tool as root to reapply profiles into the kernel.");
+    m_reapplyChk = makeReapplyCheckBox(this);
     topRow->Add(m_reapplyChk, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 16);
 
     // Per-denial actions live in a dropdown menu (also available by
@@ -402,24 +322,13 @@ bool AppArmorEventsPanel::finishEdit(const apparmor::EditResult& r,
         return false;
     }
 
-    wxString outcome = wxString::FromUTF8(r.message);
-    long icon = wxICON_INFORMATION;
-    if (m_reapplyChk && m_reapplyChk->IsEnabled() && m_reapplyChk->IsChecked()) {
-        apparmor::ReloadResult rr =
-            apparmor::reloadProfile(file.ToStdString());
-        outcome += "\n\n" + wxString::FromUTF8(rr.message);
-        if (!rr.ok)
-            icon = wxICON_WARNING; // change was written, but reload failed
-    } else {
-        outcome += "\n\nReload AppArmor (apparmor_parser -r) to apply it.";
-    }
-    if (morePermissive) {
-        outcome += "\n\nIf the access is still denied after reloading, the "
-                   "affected program may need restarting: a process that has "
-                   "no_new_privs set (most JVM / sandboxed apps) does not pick "
-                   "up a more-permissive profile change while running.";
-    }
-    wxMessageBox(outcome, "AppArmor edit", wxOK | icon, this);
+    const EditOutcome outcome = reapplyAfterEdit(
+        r, file,
+        m_reapplyChk && m_reapplyChk->IsEnabled() && m_reapplyChk->IsChecked(),
+        morePermissive);
+    wxMessageBox(outcome.text, "AppArmor edit",
+                 wxOK | (outcome.reloadFailed ? wxICON_WARNING : wxICON_INFORMATION),
+                 this);
 
     // Re-parse the profiles and recompute so the change is reflected.
     if (m_reloadProfiles)
@@ -492,7 +401,7 @@ void AppArmorEventsPanel::applyDecision(apparmor::Decision decision) {
     if (dlg.ShowModal() != wxID_OK)
         return;
 
-    const std::string finalRule = normalizeRule(dlg.rule().ToStdString());
+    const std::string finalRule = apparmor::normalizeRule(dlg.rule().ToStdString());
     if (finalRule.empty()) {
         wxMessageBox("The rule is empty; nothing was written.", "AppArmor edit",
                      wxOK | wxICON_INFORMATION, this);
@@ -546,7 +455,7 @@ void AppArmorEventsPanel::maybeAddPeerRule(const apparmor::DenialGroup& g,
     if (dlg.ShowModal() != wxID_OK)
         return;
 
-    const std::string finalRule = normalizeRule(dlg.rule().ToStdString());
+    const std::string finalRule = apparmor::normalizeRule(dlg.rule().ToStdString());
     if (finalRule.empty())
         return;
 

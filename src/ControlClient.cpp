@@ -27,9 +27,9 @@ std::string errnoText(const char* what) {
 ClientResult request(const std::string& path, std::string_view req,
                      std::chrono::milliseconds timeout) {
     using Status = ClientResult::Status;
-    if (req.size() > kMaxLine || req.find('\n') != std::string_view::npos)
+    if (req.size() > maxLineFor(req) || req.find('\n') != std::string_view::npos)
         return fail(Status::Failed, "the request must be one line of at most " +
-                                        std::to_string(kMaxLine) + " bytes");
+                                        std::to_string(maxLineFor(req)) + " bytes");
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     socklen_t len = sizeof addr;

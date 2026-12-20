@@ -11,10 +11,12 @@
 
 #include "ControlPermissions.h"
 #include "ControlServer.h"
+#include "ControlSuggestions.h"
 #include "ControlWorker.h"
 #include "MainFrame.h"
 #include "PermissionDialog.h"
 #include "ProfileIndex.h"
+#include "SuggestionDialog.h"
 
 namespace {
 // Set up in main() before wxWidgets starts (the worker must be forked while
@@ -44,8 +46,14 @@ public:
                 [this](const control::Permissions::Pending& p) {
                     CallAfter([this, p] { askPermission(p); });
                 });
+            // Rule suggestions likewise.
+            m_suggestions = std::make_unique<control::Suggestions>(
+                [this](const control::Suggestions::Pending& s) {
+                    CallAfter([this, s] { showSuggestion(s); });
+                });
             m_control.start(std::move(*g_control),
-                            control::makeHandler(*m_permissions, m_profiles));
+                            control::makeHandler(*m_permissions, m_profiles, {}, {},
+                                                 m_suggestions.get()));
             g_control.reset();
         }
         return true;
@@ -82,9 +90,37 @@ private:
 #endif
     }
 
-    wxFrame* m_frame = nullptr;
+    // The same for a rule suggestion: the user adds some or all of the rules
+    // to the profile, or dismisses them.
+    void showSuggestion(const control::Suggestions::Pending& s) {
+        if (!m_suggestions)
+            return;
+        const std::uint32_t id = s.id;
+        auto* dlg = new SuggestionDialog(
+            m_frame, s,
+            [this, id](const control::Suggestions::State& answer) {
+                if (m_suggestions)
+                    m_suggestions->finish(id, answer);
+            },
+            [this] {
+                if (m_frame)
+                    m_frame->profilesChanged();
+            });
+        dlg->Show();
+        dlg->Raise();
+        if (m_frame)
+            m_frame->RequestUserAttention(wxUSER_ATTENTION_ERROR);
+#if wxUSE_NOTIFICATION_MESSAGE
+        wxNotificationMessage note("linuxauditmgr: rule suggestion",
+                                   SuggestionDialog::describe(s), m_frame);
+        note.Show(wxNotificationMessage::Timeout_Never);
+#endif
+    }
+
+    MainFrame* m_frame = nullptr;
     apparmor::ProfileIndex m_profiles;
     std::unique_ptr<control::Permissions> m_permissions;
+    std::unique_ptr<control::Suggestions> m_suggestions;
     // Last: stopped (and destroyed) before what its handler uses.
     control::ControlServer m_control;
 };

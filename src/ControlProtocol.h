@@ -3,9 +3,9 @@
 // The control socket's protocols.
 //
 // External (clients <-> unprivileged worker): text lines over a UNIX stream
-// socket. A request is one line of at most kMaxLine bytes, made of ASCII
-// letters, digits and spaces; the reply is one line starting with "OK " or
-// "ERR ".
+// socket. A request is one line of at most kMaxLine bytes (kMaxSuggestLine for
+// SUGGEST), made of ASCII letters, digits and spaces; the reply is one line
+// starting with "OK " or "ERR ".
 //
 // Internal (worker <-> privileged process): fixed-size binary records over a
 // SOCK_SEQPACKET socketpair. The worker only ever forwards commands it has
@@ -22,6 +22,12 @@ namespace control {
 
 // Longest request line accepted from a client, without the newline.
 inline constexpr std::size_t kMaxLine = 1024;
+// The same for SUGGEST, which carries rules (hex-encoded).
+inline constexpr std::size_t kMaxSuggestLine = 32 * 1024;
+
+// The longest line allowed for a request starting with `line` (complete or
+// not): kMaxSuggestLine if its first word is SUGGEST, kMaxLine otherwise.
+std::size_t maxLineFor(std::string_view line);
 
 // Commands. Whoami is answered by the worker itself; the others are forwarded
 // to the privileged process.
@@ -49,10 +55,21 @@ enum class Command : std::uint32_t {
     // One page of the source file that defines a profile
     // ("PROFILE <hex profile> [start]"); needs that profile's permission.
     Profile = 10,
+    // Suggest rules for a profile; the user accepts or dismisses them
+    // ("SUGGEST <hex profile> <hex rules> [<hex reason>]").
+    Suggest = 11,
+    // The state of the caller's suggestion ("SUGGESTION <id>").
+    Suggestion = 12,
 };
 
 // Longest profile name a request may carry (bytes, before hex encoding).
 inline constexpr std::size_t kMaxArg = 255;
+// Longest SUGGEST rules text (bytes, before hex encoding; one rule per line)
+// and reason. A SUGGEST line with all three at their longest still fits
+// kMaxSuggestLine.
+inline constexpr std::size_t kMaxSuggestText = 15 * 1024;
+inline constexpr std::size_t kMaxReason = 500;
+static_assert(8 + 2 * kMaxArg + 1 + 2 * kMaxSuggestText + 1 + 2 * kMaxReason <= kMaxSuggestLine);
 
 // Does the privileged process handle this command?
 bool forwarded(Command c);
@@ -70,11 +87,18 @@ struct Peer {
 struct ParsedLine {
     std::optional<Command> command;
     std::string error; // set when command is empty
-    // REQUEST LOGS / LOGS / REQUEST PROFILE / PROFILE: the profile name, decoded from hex: printable
-    // ASCII, 1 to kMaxArg bytes.
+    // REQUEST LOGS / LOGS / REQUEST PROFILE / PROFILE / SUGGEST: the profile
+    // name, decoded from hex: printable ASCII, 1 to kMaxArg bytes.
     std::string arg;
-    // LOGS / LOADED: the first entry to return; PROFILE: the first byte.
+    // LOGS / LOADED: the first entry to return; PROFILE: the first byte;
+    // SUGGESTION: the suggestion's id.
     std::uint32_t start = 0;
+    // SUGGEST: the rules, decoded from hex: printable ASCII and newlines, 1 to
+    // kMaxSuggestText bytes.
+    std::string text;
+    // SUGGEST: the caller's reason, decoded from hex: printable ASCII, at most
+    // kMaxReason bytes; empty when not given.
+    std::string reason;
 };
 
 // Parse one client line (without the line ending).
@@ -95,7 +119,7 @@ std::string hexEncode(std::string_view data);
 
 inline constexpr std::uint32_t kRequestMagic = 0x4c414d51;  // "LAMQ"
 inline constexpr std::uint32_t kResponseMagic = 0x4c414d52; // "LAMR"
-inline constexpr std::uint32_t kVersion = 3;
+inline constexpr std::uint32_t kVersion = 4;
 inline constexpr std::size_t kLabelSize = 256;
 inline constexpr std::size_t kTextSize = 32768;
 
@@ -110,6 +134,10 @@ struct RequestRecord {
     char label[kLabelSize]; // NUL-terminated, printable ASCII
     char arg[kMaxArg + 1];  // NUL-terminated, printable ASCII
     std::uint32_t start;
+    // SUGGEST only (empty otherwise), NUL-terminated: the rules (printable
+    // ASCII and '\n') and the reason (printable ASCII).
+    char text[kMaxSuggestText + 1];
+    char reason[kMaxReason + 1];
 };
 
 struct ResponseRecord {
@@ -126,6 +154,8 @@ struct Request {
     Peer peer;
     std::string arg;
     std::uint32_t start = 0;
+    std::string text;   // SUGGEST: the rules
+    std::string reason; // SUGGEST: the reason
 };
 
 struct Response {
@@ -135,7 +165,8 @@ struct Response {
 };
 
 RequestRecord encodeRequest(const Request& r);
-// Validates size, magic, version, the command and the label's characters.
+// Validates size, magic, version, the command and the characters of every
+// text field (text and reason must be empty except for SUGGEST).
 std::optional<Request> decodeRequest(const void* data, std::size_t len);
 
 ResponseRecord encodeResponse(const Response& r);

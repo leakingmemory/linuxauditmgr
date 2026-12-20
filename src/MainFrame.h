@@ -23,6 +23,10 @@ public:
     // Keep `index` in step with the loaded events (for the control socket).
     void setProfileIndex(apparmor::ProfileIndex* index);
 
+    // A profile file was changed outside the AppArmor tab (a rule suggestion
+    // was accepted): re-read the profiles and recompute the views.
+    void profilesChanged();
+
 private:
     // Virtual list callbacks.
     wxString OnGetItemText(long item, long column) const;

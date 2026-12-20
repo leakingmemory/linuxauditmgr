@@ -12,36 +12,90 @@ bool printable(char c) {
     return c >= 0x20 && c <= 0x7e;
 }
 
-// Copy into a fixed buffer, NUL-terminated, sanitized.
+// Copy into a fixed buffer, NUL-terminated, sanitized (keeping newlines when
+// `lines`).
 template <std::size_t N>
-void fill(char (&dst)[N], std::string_view src) {
-    const std::string clean = sanitize(src, N - 1);
+void fill(char (&dst)[N], std::string_view src, bool lines = false) {
     std::memset(dst, 0, N);
-    std::memcpy(dst, clean.data(), clean.size());
+    const std::size_t n = std::min(src.size(), N - 1);
+    for (std::size_t i = 0; i < n; ++i)
+        dst[i] = printable(src[i]) || (lines && src[i] == '\n') ? src[i] : '?';
 }
 
-// A fixed buffer must hold a NUL and only printable characters before it.
+// A fixed buffer must hold a NUL and only printable characters (and newlines
+// when `lines`) before it.
 template <std::size_t N>
-std::optional<std::string> read(const char (&src)[N]) {
+std::optional<std::string> read(const char (&src)[N], bool lines = false) {
     const void* nul = std::memchr(src, '\0', N);
     if (!nul)
         return std::nullopt;
     const std::size_t len = static_cast<const char*>(nul) - src;
     for (std::size_t i = 0; i < len; ++i)
-        if (!printable(src[i]))
+        if (!printable(src[i]) && !(lines && src[i] == '\n'))
             return std::nullopt;
     return std::string(src, len);
 }
 
 bool validCommand(std::uint32_t c) {
     return c >= static_cast<std::uint32_t>(Command::Ping) &&
-           c <= static_cast<std::uint32_t>(Command::Profile);
+           c <= static_cast<std::uint32_t>(Command::Suggestion);
+}
+
+enum class Hex { Ok, NotHex, NotPrintable };
+
+// Decode an upper-case hex word (parseLine upper-cases words) of at most `max`
+// bytes into `out`: printable ASCII, and newlines when `lines`.
+Hex decodeHex(const std::string& hex, std::size_t max, bool lines, std::string& out) {
+    out.clear();
+    if (hex.size() % 2 != 0 || hex.size() > 2 * max)
+        return Hex::NotHex;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'A' && c <= 'F')
+            return c - 'A' + 10;
+        return -1;
+    };
+    out.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = nibble(hex[i]), lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0)
+            return Hex::NotHex;
+        const char c = static_cast<char>(hi * 16 + lo);
+        if (!printable(c) && !(lines && c == '\n'))
+            return Hex::NotPrintable;
+        out.push_back(c);
+    }
+    return Hex::Ok;
+}
+
+// A decimal number of at most 9 digits.
+std::optional<std::uint32_t> number(const std::string& n) {
+    if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos)
+        return std::nullopt;
+    return static_cast<std::uint32_t>(std::stoul(n));
 }
 
 } // namespace
 
 bool forwarded(Command c) {
     return c != Command::Whoami;
+}
+
+std::size_t maxLineFor(std::string_view line) {
+    const auto first = line.find_first_not_of(' ');
+    if (first == std::string_view::npos)
+        return kMaxLine;
+    constexpr std::string_view kSuggest = "SUGGEST ";
+    const std::string_view head = line.substr(first, kSuggest.size());
+    if (head.size() != kSuggest.size())
+        return kMaxLine;
+    for (std::size_t i = 0; i < kSuggest.size(); ++i) {
+        const char c = head[i];
+        if ((c >= 'a' && c <= 'z' ? c - 32 : c) != kSuggest[i])
+            return kMaxLine;
+    }
+    return kMaxSuggestLine;
 }
 
 std::string sanitize(std::string_view s, std::size_t max) {
@@ -64,7 +118,7 @@ static ParsedLine failed(std::string error) {
 ParsedLine parseLine(std::string_view line) {
     if (!line.empty() && line.back() == '\r')
         line.remove_suffix(1);
-    if (line.size() > kMaxLine)
+    if (line.size() > maxLineFor(line))
         return failed("line too long");
     // Words of letters and digits, upper-cased, separated by spaces.
     std::vector<std::string> words;
@@ -97,47 +151,77 @@ ParsedLine parseLine(std::string_view line) {
             return failed(verb + " needs the profile name, hex-encoded");
         if (words.size() > 3)
             return failed("unexpected arguments");
-        const std::string& hex = words[at];
-        if (hex.size() % 2 != 0 || hex.size() > 2 * kMaxArg)
-            return failed("the profile name must be hex, at most 255 bytes");
         std::string name;
-        for (std::size_t i = 0; i < hex.size(); i += 2) {
-            auto nibble = [](char c) -> int {
-                if (c >= '0' && c <= '9')
-                    return c - '0';
-                if (c >= 'A' && c <= 'F')
-                    return c - 'A' + 10;
-                return -1;
-            };
-            const int hi = nibble(hex[i]), lo = nibble(hex[i + 1]);
-            if (hi < 0 || lo < 0)
-                return failed("the profile name must be hex, at most 255 bytes");
-            const char c = static_cast<char>(hi * 16 + lo);
-            if (!printable(c))
-                return failed("the profile name must be printable ASCII");
-            name.push_back(c);
+        switch (decodeHex(words[at], kMaxArg, false, name)) {
+        case Hex::Ok: break;
+        case Hex::NotHex: return failed("the profile name must be hex, at most 255 bytes");
+        case Hex::NotPrintable: return failed("the profile name must be printable ASCII");
         }
         const bool profile = verb == "PROFILE";
         const Command command = isRequest ? (profile ? Command::RequestProfile : Command::RequestLogs)
                                           : (profile ? Command::Profile : Command::Logs);
-        ParsedLine out{command, {}, name, 0};
+        ParsedLine out{command, {}, name, 0, {}, {}};
         if (!isRequest && words.size() == 3) {
-            const std::string& n = words[2];
-            if (n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos)
+            const auto n = number(words[2]);
+            if (!n)
                 return failed("the start must be a number");
-            out.start = static_cast<std::uint32_t>(std::stoul(n));
+            out.start = *n;
         }
         return out;
+    }
+
+    // SUGGEST <hex profile> <hex rules> [<hex reason>]
+    if (words[0] == "SUGGEST") {
+        if (words.size() < 3)
+            return failed("SUGGEST needs the profile name and the rules, hex-encoded");
+        if (words.size() > 4)
+            return failed("unexpected arguments");
+        ParsedLine out{Command::Suggest, {}, {}, 0, {}, {}};
+        switch (decodeHex(words[1], kMaxArg, false, out.arg)) {
+        case Hex::Ok: break;
+        case Hex::NotHex: return failed("the profile name must be hex, at most 255 bytes");
+        case Hex::NotPrintable: return failed("the profile name must be printable ASCII");
+        }
+        switch (decodeHex(words[2], kMaxSuggestText, true, out.text)) {
+        case Hex::Ok: break;
+        case Hex::NotHex:
+            return failed("the rules must be hex, at most " + std::to_string(kMaxSuggestText) +
+                          " bytes");
+        case Hex::NotPrintable:
+            return failed("the rules must be printable ASCII, one rule per line");
+        }
+        if (words.size() == 4) {
+            switch (decodeHex(words[3], kMaxReason, false, out.reason)) {
+            case Hex::Ok: break;
+            case Hex::NotHex:
+                return failed("the reason must be hex, at most " + std::to_string(kMaxReason) +
+                              " bytes");
+            case Hex::NotPrintable: return failed("the reason must be printable ASCII");
+            }
+        }
+        return out;
+    }
+
+    // SUGGESTION <id>
+    if (words[0] == "SUGGESTION") {
+        if (words.size() < 2)
+            return failed("SUGGESTION needs the suggestion's id");
+        if (words.size() > 2)
+            return failed("unexpected arguments");
+        const auto id = number(words[1]);
+        if (!id)
+            return failed("the id must be a number");
+        return {Command::Suggestion, {}, {}, *id, {}, {}};
     }
 
     // LOADED [start]
     if (words[0] == "LOADED" && words.size() > 1) {
         if (words.size() > 2)
             return failed("unexpected arguments");
-        const std::string& n = words[1];
-        if (n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos)
+        const auto n = number(words[1]);
+        if (!n)
             return failed("the start must be a number");
-        return {Command::Loaded, {}, {}, static_cast<std::uint32_t>(std::stoul(n))};
+        return {Command::Loaded, {}, {}, *n, {}, {}};
     }
 
     // Every other command is a fixed phrase without arguments.
@@ -161,7 +245,7 @@ ParsedLine parseLine(std::string_view line) {
     }
     for (const auto& p : kPhrases)
         if (joined == p.text)
-            return {p.command, {}, {}, 0};
+            return {p.command, {}, {}, 0, {}, {}};
     for (const auto& p : kPhrases)
         if (joined.starts_with(std::string(p.text) + ' '))
             return failed("unexpected arguments");
@@ -183,6 +267,8 @@ RequestRecord encodeRequest(const Request& r) {
     fill(rec.label, r.peer.label);
     fill(rec.arg, r.arg);
     rec.start = r.start;
+    fill(rec.text, r.text, true);
+    fill(rec.reason, r.reason);
     return rec;
 }
 
@@ -196,7 +282,12 @@ std::optional<Request> decodeRequest(const void* data, std::size_t len) {
         return std::nullopt;
     auto label = read(rec.label);
     auto arg = read(rec.arg);
-    if (!label || !arg)
+    auto text = read(rec.text, true);
+    auto reason = read(rec.reason);
+    if (!label || !arg || !text || !reason)
+        return std::nullopt;
+    if (rec.command != static_cast<std::uint32_t>(Command::Suggest) &&
+        (!text->empty() || !reason->empty()))
         return std::nullopt;
     Request r;
     r.clientId = rec.clientId;
@@ -207,6 +298,8 @@ std::optional<Request> decodeRequest(const void* data, std::size_t len) {
     r.peer.label = std::move(*label);
     r.arg = std::move(*arg);
     r.start = rec.start;
+    r.text = std::move(*text);
+    r.reason = std::move(*reason);
     return r;
 }
 
