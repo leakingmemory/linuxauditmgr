@@ -1,5 +1,7 @@
 #include <catch2/catch_all.hpp>
 
+#include <linux/capability.h>
+
 #include "AppArmorDenials.h"
 #include "AppArmorEditor.h"
 #include "AppArmorParser.h"
@@ -673,7 +675,7 @@ profile app /usr/bin/app {
         mk("/usr/bin/app", "open", "file", "/home/u/.cache/f", "r", false), // [5]
         mk("/usr/bin/app", "signal", "signal", "/usr/bin/other", "receive"), // [6]
         mk("/usr/bin/app", "signal", "signal", "/usr/bin/other", "send"),    // [7]
-        mk("/usr/bin/app", "capable", "cap", "", "net_raw"),     // [8] other class
+        mk("/usr/bin/app", "create", "net", "", "create"),       // [8] other class
     };
     correlate(groups, profiles);
 
@@ -1017,4 +1019,275 @@ TEST_CASE("rule hits: no deny rule is credited for the link subset check") {
     REQUIRE(hits.size() == 2);
     CHECK(hits[0].count == 0);
     CHECK(hits[1].count == 0);
+}
+
+namespace {
+// ss under /opt/bin/claude, and a helper of Discord; two spaces before capname.
+const std::string kClaudePtrace =
+    R"(type=AVC msg=audit(1798124715.652:3892753): apparmor="DENIED" operation="capable" )"
+    R"(class="cap" profile="/opt/bin/claude" pid=405230 comm="ss" capability=19  )"
+    R"(capname="sys_ptrace")";
+const std::string kDiscordPtrace =
+    R"(type=AVC msg=audit(1798125528.190:3893283): apparmor="DENIED" operation="capable" )"
+    R"(class="cap" profile="/usr/bin/discord" pid=2724972 comm="Utils" capability=19  )"
+    R"(capname="sys_ptrace")";
+
+// A capability record of /opt/bin/claude that ends in `fields`.
+std::string capRecord(const std::string& fields, const std::string& verdict = "DENIED") {
+    return "type=AVC msg=audit(1798124800.100:3892800): apparmor=\"" + verdict +
+           "\" operation=\"capable\" class=\"cap\" profile=\"/opt/bin/claude\" "
+           "pid=405231 comm=\"ps\" " + fields;
+}
+
+Denial denialOf(const std::string& record) {
+    auto d = denialFromEvent(eventFromLine(record));
+    REQUIRE(d.has_value());
+    return *d;
+}
+
+// The one group of `record`, correlated with /opt/bin/claude having `rules`.
+DenialGroup correlatedCap(const std::string& record, const std::string& rules) {
+    std::vector<DenialGroup> groups = aggregateDenials({denialOf(record)});
+    correlate(groups, parseText("/opt/bin/claude {\n  " + rules + "\n}\n", "opt.bin.claude"));
+    REQUIRE(groups.size() == 1);
+    return groups[0];
+}
+} // namespace
+
+TEST_CASE("the target of a capability denial is the capability's name") {
+    const Denial claude = denialOf(kClaudePtrace);
+    CHECK(claude.profile == "/opt/bin/claude");
+    CHECK(claude.operation == "capable");
+    CHECK(claude.klass == "cap");
+    CHECK(claude.comm == "ss");
+    CHECK(claude.target == "sys_ptrace");
+    CHECK(isCapabilityDenial(claude));
+    CHECK(ruleKindFor(claude) == RuleKind::Capability);
+    CHECK(*buildRule(claude, Decision::Allow) == "capability sys_ptrace,");
+    CHECK(*buildRule(claude, Decision::Deny) == "deny capability sys_ptrace,");
+    CHECK_FALSE(buildPeerRule(claude, Decision::Allow).has_value());
+
+    const Denial discord = denialOf(kDiscordPtrace);
+    CHECK(discord.profile == "/usr/bin/discord");
+    CHECK(discord.target == "sys_ptrace");
+
+    // A kernel that does not log the class.
+    std::string old = kClaudePtrace;
+    old.erase(old.find("class=\"cap\" "), 12);
+    CHECK(denialOf(old).klass.empty());
+    CHECK(denialOf(old).target == "sys_ptrace");
+    CHECK(*buildRule(denialOf(old), Decision::Allow) == "capability sys_ptrace,");
+
+    // Only capability records have one; others keep their path or peer.
+    const Denial file = denialOf(
+        R"(type=AVC msg=audit(1.0:1): apparmor="DENIED" operation="open" class="file" )"
+        R"(profile="p" name="/x" requested_mask="r" denied_mask="r" capname="sys_admin")");
+    CHECK(file.target == "/x");
+    CHECK_FALSE(isCapabilityDenial(file));
+}
+
+TEST_CASE("one row per profile and capability") {
+    std::vector<Denial> denials = {
+        denialOf(kClaudePtrace),
+        denialOf(kDiscordPtrace),
+        denialOf(capRecord(R"(capability=12  capname="net_admin")")),
+        denialOf(capRecord(R"(capability=19  capname="sys_ptrace")")),
+        denialOf(capRecord("capability=19")), // the same one, by number only
+    };
+    const auto groups = aggregateDenials(denials);
+    REQUIRE(groups.size() == 3);
+    CHECK(groups[0].sample.profile == "/opt/bin/claude"); // highest count first
+    CHECK(groups[0].sample.target == "sys_ptrace");
+    CHECK(groups[0].count == 3);
+    CHECK(groups[0].firstSeen == Catch::Approx(1798124715.652).epsilon(1e-12));
+    CHECK(groups[0].lastSeen == Catch::Approx(1798124800.100).epsilon(1e-12));
+    CHECK(groups[1].sample.profile == "/opt/bin/claude");
+    CHECK(groups[1].sample.target == "net_admin");
+    CHECK(groups[1].count == 1);
+    CHECK(groups[2].sample.profile == "/usr/bin/discord");
+    CHECK(groups[2].sample.target == "sys_ptrace");
+}
+
+TEST_CASE("a capability record without capname: the name for its number") {
+    auto byNumber = [](const std::string& number) {
+        return denialOf(capRecord("capability=" + number));
+    };
+    CHECK(byNumber("19").target == "sys_ptrace");
+    CHECK(*buildRule(byNumber("19"), Decision::Deny) == "deny capability sys_ptrace,");
+    for (const auto& [number, name] : std::vector<std::pair<int, std::string>>{
+             {CAP_CHOWN, "chown"},
+             {CAP_KILL, "kill"},
+             {CAP_LINUX_IMMUTABLE, "linux_immutable"},
+             {CAP_NET_ADMIN, "net_admin"},
+             {CAP_SYS_ADMIN, "sys_admin"},
+             {CAP_MKNOD, "mknod"},
+             {CAP_SETFCAP, "setfcap"},
+             {CAP_SYSLOG, "syslog"},
+             {CAP_AUDIT_READ, "audit_read"},
+             {CAP_BPF, "bpf"},
+             {CAP_CHECKPOINT_RESTORE, "checkpoint_restore"}})
+        CHECK(byNumber(std::to_string(number)).target == name);
+
+    // Not known here: shown as it is, but no rule for it.
+    for (const char* number : {"41", "4096", "-1", "19x", "99999999999999999999999"}) {
+        CAPTURE(number);
+        const Denial d = byNumber(number);
+        CHECK(d.target == std::string("capability ") + number);
+        CHECK_FALSE(buildRule(d, Decision::Allow).has_value());
+        CHECK_FALSE(buildRule(d, Decision::Deny).has_value());
+    }
+    const Denial neither = denialOf(capRecord("info=\"x\""));
+    CHECK(neither.target.empty());
+    CHECK_FALSE(buildRule(neither, Decision::Allow).has_value());
+}
+
+TEST_CASE("only a capability name from the log goes into a rule") {
+    for (const char* name :
+         {"sys_ptrace, /** rwix", "sys_ptrace,", "sys_ptrace net_admin", "sys_ptrace } x {",
+          "SYS_PTRACE", "sys-ptrace", "sys_ptrace#", "sys_ptr\xc3\xa5" "ce", "@{X}", "19",
+          "sys_ptrace\tfile", "/etc/shadow"}) {
+        CAPTURE(name);
+        const Denial d =
+            denialOf(capRecord(std::string("capability=19  capname=\"") + name + "\""));
+        CHECK(d.target == name); // shown as logged
+        CHECK_FALSE(isCapabilityName(d.target));
+        CHECK_FALSE(buildRule(d, Decision::Allow).has_value());
+        CHECK_FALSE(buildRule(d, Decision::Deny).has_value());
+        // Nor is it taken for the real one, or for a path.
+        std::vector<DenialGroup> groups = aggregateDenials({d});
+        correlate(groups, parseText("/opt/bin/claude {\n  capability sys_ptrace net_admin,\n"
+                                    "  file,\n}\n"));
+        CHECK(groups.at(0).correlation == Correlation::Implicit);
+    }
+    CHECK(isCapabilityName("sys_ptrace"));
+    CHECK_FALSE(isCapabilityName(""));
+}
+
+TEST_CASE("capability denials are matched against capability rules") {
+    struct Case {
+        const char* rules;
+        Correlation correlation;
+        const char* matched;
+    };
+    const Case cases[] = {
+        // Allowed in the file, by a rule for this one, for several or for all.
+        {"capability sys_ptrace,", Correlation::AllowedInFile, "capability sys_ptrace"},
+        {"capability net_admin sys_ptrace kill,", Correlation::AllowedInFile,
+         "capability net_admin sys_ptrace kill"},
+        {"capability,", Correlation::AllowedInFile, "capability"},
+        {"audit capability sys_ptrace,", Correlation::AllowedInFile,
+         "audit capability sys_ptrace"},
+        {"allow capability sys_ptrace,", Correlation::AllowedInFile,
+         "allow capability sys_ptrace"},
+        {"capability net_admin,\n  capability sys_ptrace,", Correlation::AllowedInFile,
+         "capability sys_ptrace"},
+        // Denied by a rule, also when another one allows it.
+        {"deny capability sys_ptrace,", Correlation::ExplicitDeny,
+         "deny capability sys_ptrace"},
+        {"audit deny capability sys_ptrace,", Correlation::ExplicitDeny,
+         "audit deny capability sys_ptrace"},
+        {"audit deny capability net_admin sys_ptrace,", Correlation::ExplicitDeny,
+         "audit deny capability net_admin sys_ptrace"},
+        {"deny capability,", Correlation::ExplicitDeny, "deny capability"},
+        {"capability,\n  deny capability sys_ptrace,", Correlation::ExplicitDeny,
+         "deny capability sys_ptrace"},
+        // Rules for something else.
+        {"", Correlation::Implicit, ""},
+        {"capability net_admin,", Correlation::Implicit, ""},
+        {"deny capability net_admin sys_admin,", Correlation::Implicit, ""},
+        {"capability sys_ptrace_x,", Correlation::Implicit, ""},
+        {"ptrace,\n  file,\n  network,\n  deny userns,", Correlation::Implicit, ""},
+    };
+    for (const Case& c : cases) {
+        CAPTURE(c.rules);
+        const auto g = correlatedCap(kClaudePtrace, c.rules);
+        CHECK(g.correlation == c.correlation);
+        CHECK(g.matchedRule == c.matched);
+    }
+
+    // A rule over two lines, with a comment in it.
+    const auto g =
+        correlatedCap(kClaudePtrace, "capability net_admin # for ip\n    sys_ptrace,");
+    CHECK(g.correlation == Correlation::AllowedInFile);
+
+    auto older = correlatedCap(kClaudePtrace, "capability sys_ptrace,");
+    older.fileChanged = older.lastSeen - 60;
+    CHECK(kindText(older) == "allowed by rule (older version in use)");
+    CHECK(explain(older).find("    capability sys_ptrace,\n") != std::string::npos);
+    CHECK(explain(older).find("still has an older version") == std::string::npos);
+
+    std::vector<DenialGroup> unknown = aggregateDenials({denialOf(kDiscordPtrace)});
+    correlate(unknown, parseText("/opt/bin/claude {\n  capability,\n}\n"));
+    CHECK(unknown.at(0).correlation == Correlation::Unknown);
+}
+
+TEST_CASE("the suggested capability rule settles the denial it came from") {
+    for (const Decision decision : {Decision::Allow, Decision::Deny}) {
+        auto g = correlatedCap(kClaudePtrace, "capability net_admin,");
+        REQUIRE(g.correlation == Correlation::Implicit);
+        const auto rule = buildRule(g, decision);
+        REQUIRE(rule.has_value());
+        g = correlatedCap(kClaudePtrace, "capability net_admin,\n  " + *rule);
+        CHECK(g.correlation == (decision == Decision::Allow ? Correlation::AllowedInFile
+                                                            : Correlation::ExplicitDeny));
+        CHECK(g.matchedRule + ',' == *rule);
+    }
+}
+
+TEST_CASE("allowed capabilities are correlated by name too") {
+    auto event = eventFromLine(capRecord(R"(capability=19  capname="sys_ptrace")", "ALLOWED"));
+    CHECK_FALSE(denialFromEvent(event).has_value());
+    auto a = allowFromEvent(event);
+    REQUIRE(a.has_value());
+    CHECK(a->target == "sys_ptrace");
+    Denial other = *a;
+    other.target = "net_admin";
+
+    std::vector<DenialGroup> groups = aggregateDenials({*a, *a, other});
+    correlateAllows(groups, parseText("/opt/bin/claude flags=(complain) {\n"
+                                      "  capability kill sys_ptrace,\n}\n"));
+    REQUIRE(groups.size() == 2);
+    CHECK(groups[0].sample.target == "sys_ptrace");
+    CHECK(groups[0].correlation == Correlation::AllowedByRule);
+    CHECK(groups[0].matchedRule == "capability kill sys_ptrace");
+    CHECK(groups[1].correlation == Correlation::ComplainOnly);
+    CHECK(*buildRule(groups[1], Decision::Allow) == "capability net_admin,");
+}
+
+TEST_CASE("rule hits: capability rules are credited by name") {
+    auto profiles = parseText("/opt/bin/claude {\n"
+                              "  deny capability net_admin,\n"            // [0]
+                              "  audit deny capability kill sys_ptrace,\n" // [1]
+                              "  capability chown,\n"                     // [2]
+                              "  capability,\n}\n");                      // [3]
+    REQUIRE(profiles.size() == 1);
+    REQUIRE(profiles[0].rules.size() == 4);
+    const Denial ptrace = denialOf(kClaudePtrace);
+    Denial chown = ptrace, bpf = ptrace;
+    chown.target = "chown";
+    bpf.target = "bpf";
+    const auto hits =
+        countRuleHits(profiles[0], {ptrace, ptrace, denialOf(kDiscordPtrace)}, {chown, bpf});
+    CHECK(hits[0].count == 0);
+    CHECK(hits[1].count == 2); // not Discord's: another profile
+    CHECK(hits[1].lastSeen == ptrace.timestamp);
+    CHECK(hits[2].count == 1);
+    CHECK(hits[3].count == 1);
+}
+
+TEST_CASE("reversing a deny rule: which other capabilities that allows") {
+    CHECK(reverseAlsoAllows(correlatedCap(kClaudePtrace, "audit deny capability sys_ptrace,"))
+              .empty());
+    CHECK(reverseAlsoAllows(correlatedCap(
+              kClaudePtrace, "audit deny capability net_admin sys_ptrace sys_admin,")) ==
+          "net_admin, sys_admin");
+    CHECK(reverseAlsoAllows(correlatedCap(kClaudePtrace, "audit deny capability,")) ==
+          "every other capability");
+    // No matched rule, or not a capability.
+    CHECK(reverseAlsoAllows(correlatedCap(kClaudePtrace, "")).empty());
+    DenialGroup file;
+    file.sample.klass = "file";
+    file.sample.target = "/etc/x";
+    file.matchedRule = "deny /etc/** r";
+    CHECK(reverseAlsoAllows(file).empty());
 }

@@ -278,6 +278,38 @@ TEST_CASE("addRuleToProfile only subsumes same owner/audit qualifier") {
     std::filesystem::remove_all(path.parent_path());
 }
 
+TEST_CASE("a capability rule from a denial is added once") {
+    Denial d;
+    d.profile = "/usr/bin/demo";
+    d.operation = "capable";
+    d.klass = "cap";
+    d.target = "sys_ptrace";
+    auto path = writeTemp("demo_cap", "profile demo /usr/bin/demo {\n"
+                                      "  capability net_admin,\n"
+                                      "  /etc/a r,\n"
+                                      "}\n");
+
+    const std::string rule = *buildRule(d, Decision::Deny);
+    CHECK_FALSE(ruleSupportsOwner(rule));
+    CHECK_FALSE(checkEditedRule(rule).has_value());
+    auto res = addRuleToProfile(path.string(), d.profile, rule);
+    CHECK(res.ok);
+    CHECK(res.added == 1);
+    const std::string after = slurp(path);
+    CHECK(after == "profile demo /usr/bin/demo {\n"
+                   "  capability net_admin,\n"
+                   "  /etc/a r,\n"
+                   "  deny capability sys_ptrace,\n"
+                   "}\n");
+
+    res = addRuleToProfile(path.string(), d.profile, rule);
+    CHECK(res.ok);
+    CHECK(res.unchanged);
+    CHECK(slurp(path) == after);
+
+    std::filesystem::remove_all(path.parent_path());
+}
+
 TEST_CASE("reverseDenyRule turns a deny rule into an allow in place") {
     const std::string before =
         "profile demo /usr/bin/demo {\n"

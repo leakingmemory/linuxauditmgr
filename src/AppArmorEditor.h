@@ -107,6 +107,12 @@ struct SuggestedRules {
 // rules and every one passes.
 SuggestedRules checkSuggestedRules(const std::string& text);
 
+// The other capabilities that reversing the group's matched deny rule would
+// allow besides the denied one ("net_admin, sys_admin", or "every other
+// capability" for `deny capability,`). Empty when there are none, or when the
+// group is not about a capability.
+std::string reverseAlsoAllows(const DenialGroup& group);
+
 // Reverse an explicit deny rule into an allow, crash-safely: find the rule in
 // the named profile whose text matches `denyRuleRaw` (e.g. the matched rule of
 // an "explicit deny" denial) and rewrite it in place with the leading `deny`

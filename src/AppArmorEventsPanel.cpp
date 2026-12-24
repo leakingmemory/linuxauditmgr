@@ -113,7 +113,7 @@ AppArmorEventsPanel::AppArmorEventsPanel(wxWindow* parent, Mode mode,
                    wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
     m_searchCtrl = new wxTextCtrl(this, ID_DenSearch, "", wxDefaultPosition,
                                   wxDefaultSize, wxTE_PROCESS_ENTER);
-    m_searchCtrl->SetHint("profile, operation, path, kind...");
+    m_searchCtrl->SetHint("profile, operation, target, kind...");
     filterRow->Add(m_searchCtrl, 1, wxALIGN_CENTER_VERTICAL);
     sizer->Add(filterRow, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
 
@@ -409,6 +409,12 @@ void AppArmorEventsPanel::applyReverse() {
     msg += "File:    " + file + "\n\n";
     msg += "The 'deny' qualifier is removed so the access is allowed (crash-"
            "safely via a temp file).";
+    if (const std::string also = apparmor::reverseAlsoAllows(g); !also.empty())
+        msg += "\n\nThis rule is not only for " +
+               wxString::FromUTF8(g.sample.target) + ": reversing it also allows " +
+               wxString::FromUTF8(also) +
+               ". To allow only one, cancel, change the rule with \"Edit this deny "
+               "rule...\", and use Allow after that.";
 
     wxMessageDialog confirm(this, msg, "Confirm AppArmor edit",
                             wxYES_NO | wxICON_QUESTION);

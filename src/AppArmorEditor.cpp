@@ -105,21 +105,6 @@ std::string peerToken(const std::string& peer) {
     return escapePeerLabel(peer);
 }
 
-RuleKind kindForDenial(const Denial& d) {
-    // The class/operation determines the rule kind; only fall back to the path
-    // heuristic when neither says otherwise (a ptrace/signal peer can itself be
-    // a path, so the '/' test must not come first).
-    if (d.klass == "file")
-        return RuleKind::File;
-    if (d.operation == "ptrace" || d.klass == "ptrace")
-        return RuleKind::Ptrace;
-    if (d.operation == "signal" || d.klass == "signal")
-        return RuleKind::Signal;
-    if (!d.target.empty() && d.target[0] == '/')
-        return RuleKind::File;
-    return RuleKind::Other;
-}
-
 // Crash-safe replace: write `content` to a temp file in the same directory,
 // fsync it, verify the bytes, preserve permissions, then atomically rename it
 // over `file`. The original is never modified in place. Returns false (with
@@ -305,7 +290,7 @@ std::optional<std::string> buildRule(const Denial& d, Decision decision) {
         return linkTargetRule(d, perms);
     }
 
-    switch (kindForDenial(d)) {
+    switch (ruleKindFor(d)) {
     case RuleKind::File: {
         // The audit mask may carry letters ('c' create, 'd' delete) that are
         // not valid rule permissions; translate to a real permission string.
@@ -345,6 +330,11 @@ std::optional<std::string> buildRule(const Denial& d, Decision decision) {
             rule += " peer=" + peerToken(d.target);
         return rule + ',';
     }
+    case RuleKind::Capability:
+        // The name comes from the log; anything else in it could add rules.
+        if (!isCapabilityName(d.target))
+            return std::nullopt;
+        return prefix + "capability " + d.target + ',';
     default:
         return std::nullopt;
     }
@@ -396,7 +386,7 @@ bool ruleSupportsOwner(const std::string& ruleText) {
 }
 
 std::optional<std::string> buildPeerRule(const Denial& d, Decision decision) {
-    const RuleKind k = kindForDenial(d);
+    const RuleKind k = ruleKindFor(d);
     if (k != RuleKind::Ptrace && k != RuleKind::Signal)
         return std::nullopt;
     // Need a confined peer (it becomes the rule's profile) and our own profile
@@ -1029,6 +1019,22 @@ std::optional<std::string> spliceRule(const RuleInFile& found,
     return content;
 }
 } // namespace
+
+std::string reverseAlsoAllows(const DenialGroup& g) {
+    if (!isCapabilityDenial(g.sample))
+        return {};
+    const auto rule = parseSingleRule(g.matchedRule + ',');
+    if (!rule || rule->kind != RuleKind::Capability)
+        return {};
+    const std::vector<std::string> names = capabilitiesOf(*rule);
+    if (names.empty())
+        return "every other capability";
+    std::string out;
+    for (const auto& name : names)
+        if (name != g.sample.target)
+            out += (out.empty() ? "" : ", ") + name;
+    return out;
+}
 
 EditResult reverseDenyRule(const std::string& file,
                            const std::string& profileName,

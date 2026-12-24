@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <ctime>
+#include <iterator>
 #include <map>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace apparmor {
@@ -236,20 +239,6 @@ const Profile* findProfile(const std::vector<Profile>& profiles,
             return c;
     }
     return nullptr;
-}
-
-RuleKind kindForOperation(const Denial& d) {
-    // Class/operation wins; the '/' path heuristic is only a fallback, because
-    // a ptrace/signal peer can itself be a path.
-    if (d.klass == "file")
-        return RuleKind::File;
-    if (d.operation == "ptrace" || d.klass == "ptrace")
-        return RuleKind::Ptrace;
-    if (d.operation == "signal" || d.klass == "signal")
-        return RuleKind::Signal;
-    if (!d.target.empty() && d.target[0] == '/')
-        return RuleKind::File;
-    return RuleKind::Other;
 }
 
 // Does this profile's name (or attachment) equal the denied profile string?
@@ -616,6 +605,12 @@ private:
     std::vector<FileRule> m_files;
 };
 
+// Does a capability rule cover this capability?
+bool capabilityRuleMatches(const Rule& r, const std::string& name) {
+    const std::vector<std::string> names = capabilitiesOf(r);
+    return names.empty() || std::ranges::find(names, name) != names.end();
+}
+
 // Find the first rule in `rules` of the wanted decision that mediates `d`.
 // `effMask` is the access mask to test (the denied mask for denials, the
 // requested mask for allows): file-rule permissions for file rules, the access
@@ -627,7 +622,7 @@ const Rule* firstMatchingRule(const ProfileRules& rules, const Denial& d,
     if (isLinkDenial(d))
         if (const Rule* r = rules.linkRule(d, want))
             return r;
-    const RuleKind wantKind = kindForOperation(d);
+    const RuleKind wantKind = ruleKindFor(d);
     if (wantKind == RuleKind::File) {
         // An owner-conditional rule only matches an owner-conditional access;
         // a plain rule matches both. A perm-less rule (e.g. `deny <path>,`)
@@ -650,6 +645,8 @@ const Rule* firstMatchingRule(const ProfileRules& rules, const Denial& d,
         if ((wantKind == RuleKind::Ptrace || wantKind == RuleKind::Signal) &&
             !peerRuleMatches(r, d, effMask))
             continue;
+        if (wantKind == RuleKind::Capability && !capabilityRuleMatches(r, d.target))
+            continue;
         return &r;
     }
     return nullptr;
@@ -660,11 +657,15 @@ const Rule* firstMatchingRule(const ProfileRules& rules, const Denial& d,
 // firstMatchingRule, because a denial the file only partly allows still needs
 // a rule: every denied file permission must be granted ('a' also by 'w'); and
 // a signal rule limited to a signal set does not count, since the group's
-// signals are not known. Other classes are never covered.
+// signals are not known. A capability has no mask: it is allowed or not. Other
+// classes are never covered.
 const Rule* allowRuleCovering(const ProfileRules& rules, const Denial& d) {
+    const RuleKind kind = ruleKindFor(d);
+    if (kind == RuleKind::Capability)
+        return firstMatchingRule(rules, d, Decision::Allow, "");
     if (d.deniedMask.empty())
         return nullptr;
-    switch (kindForOperation(d)) {
+    switch (kind) {
     case RuleKind::File: {
         const Rule* first = nullptr;
         for (char c : normalizeFilePerms(d.deniedMask)) {
@@ -988,6 +989,34 @@ bool globMatch(const std::string& pattern, const std::string& text) {
 }
 
 namespace {
+// Capability names by number, as in <linux/capability.h> (part of the kernel's
+// ABI) and as apparmor_parser writes them.
+constexpr const char* kCapabilityNames[] = {
+    "chown", "dac_override", "dac_read_search", "fowner", "fsetid", "kill",
+    "setgid", "setuid", "setpcap", "linux_immutable", "net_bind_service",
+    "net_broadcast", "net_admin", "net_raw", "ipc_lock", "ipc_owner",
+    "sys_module", "sys_rawio", "sys_chroot", "sys_ptrace", "sys_pacct",
+    "sys_admin", "sys_boot", "sys_nice", "sys_resource", "sys_time",
+    "sys_tty_config", "mknod", "lease", "audit_write", "audit_control",
+    "setfcap", "mac_override", "mac_admin", "syslog", "wake_alarm",
+    "block_suspend", "audit_read", "perfmon", "bpf", "checkpoint_restore",
+};
+
+// The capability a "capable" record is about, for Denial::target.
+std::string capabilityTarget(const audit::Record& avc) {
+    if (std::string name = strOr(avc.get("capname")); !name.empty())
+        return name;
+    const std::string number = strOr(avc.get("capability"));
+    if (number.empty())
+        return {};
+    std::size_t n = 0;
+    const char* end = number.data() + number.size();
+    const auto [ptr, ec] = std::from_chars(number.data(), end, n);
+    if (ec == std::errc() && ptr == end && n < std::size(kCapabilityNames))
+        return kCapabilityNames[n];
+    return "capability " + number;
+}
+
 // Extract an AppArmor mediation record with the given verdict ("DENIED" or
 // "ALLOWED") into the shared structure.
 std::optional<Denial> aaEvent(const audit::Event& event, const char* verdict) {
@@ -1008,7 +1037,9 @@ std::optional<Denial> aaEvent(const audit::Event& event, const char* verdict) {
     d.pid = strOr(avc->get("pid"));
     d.timestamp = event.timestamp;
 
-    if (auto name = avc->get("name"))
+    if (isCapabilityDenial(d))
+        d.target = capabilityTarget(*avc);
+    else if (auto name = avc->get("name"))
         d.target = std::string(*name);
     else if (auto peer = avc->get("peer"))
         d.target = std::string(*peer);
@@ -1027,6 +1058,37 @@ std::optional<Denial> aaEvent(const audit::Event& event, const char* verdict) {
     return d;
 }
 } // namespace
+
+RuleKind ruleKindFor(const Denial& d) {
+    // Class/operation wins; the '/' path heuristic is only a fallback, because
+    // a ptrace/signal peer can itself be a path.
+    if (d.klass == "file")
+        return RuleKind::File;
+    if (d.operation == "ptrace" || d.klass == "ptrace")
+        return RuleKind::Ptrace;
+    if (d.operation == "signal" || d.klass == "signal")
+        return RuleKind::Signal;
+    if (isCapabilityDenial(d))
+        return RuleKind::Capability;
+    if (!d.target.empty() && d.target[0] == '/')
+        return RuleKind::File;
+    return RuleKind::Other;
+}
+
+bool isCapabilityDenial(const Denial& d) {
+    // Kernels that do not log a class still log the operation.
+    return d.klass == "cap" || d.operation == "capable";
+}
+
+bool isCapabilityName(const std::string& name) {
+    return !name.empty() && std::ranges::all_of(name, [](char c) {
+        return (c >= 'a' && c <= 'z') || c == '_';
+    });
+}
+
+std::vector<std::string> capabilitiesOf(const Rule& rule) {
+    return ruleTokens(rule.target);
+}
 
 bool isLinkDenial(const Denial& d) {
     return d.operation == "link" && !d.linkTarget.empty() && !d.target.empty();

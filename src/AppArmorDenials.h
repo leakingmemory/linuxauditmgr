@@ -18,7 +18,9 @@ struct Denial {
     std::string profile;       // the confined profile that was denied
     std::string operation;     // ptrace, open, link, signal, ...
     std::string klass;         // "file", "ptrace", "signal", ...
-    std::string target;        // denied path (file ops) or peer (ptrace/signal)
+    // Denied path (file ops), peer (ptrace/signal) or capability name (see
+    // isCapabilityDenial).
+    std::string target;
     std::string requestedMask; // e.g. "r", "wr", "readby"
     std::string deniedMask;
     std::string comm;
@@ -30,6 +32,23 @@ struct Denial {
     std::string linkTarget;
     std::string info; // the kernel's info= remark, usually empty
 };
+
+// The kind of rule that decides on this access; Other for a class that is not
+// known here.
+RuleKind ruleKindFor(const Denial& d);
+
+// A refused capability (operation "capable"). Its target is the name as rules
+// write it ("sys_ptrace"), or "capability <number>" when the record has only a
+// number that is not known here. The name is what the log says, so it goes into
+// a rule only if it is a capability name.
+bool isCapabilityDenial(const Denial& d);
+
+// Can `name` be a capability's name in a rule: lower-case letters and '_' only?
+bool isCapabilityName(const std::string& name);
+
+// The capabilities a `capability` rule names; none when it is for all of them
+// (`capability,`).
+std::vector<std::string> capabilitiesOf(const Rule& rule);
 
 // A hard-link denial with a known link target.
 bool isLinkDenial(const Denial& d);

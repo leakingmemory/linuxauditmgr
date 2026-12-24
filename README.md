@@ -66,7 +66,9 @@ The **Denials** sub-tab cross-references the two: it pulls the AppArmor
 `DENIED` events out of the audit log loaded in the Audit Log tab, aggregates
 identical denials (by profile / operation / target / denied mask, and link
 target) with a count and time span, and classifies each against the loaded
-profiles:
+profiles. The target is the path of a file access, the peer of a `ptrace` or
+`signal`, and for the operation `capable` the name of the capability, as rules
+write it (`sys_ptrace`), so each capability of a profile has a row of its own:
 
 - **explicit deny rule** — an `audit deny` rule in the profile matches (the
   matching rule is shown in the detail pane);
@@ -111,7 +113,8 @@ edit the profile's source file, after a confirmation dialog showing the exact
 change and file:
 
 - for an **implicit** denial, **Allow** or **Deny** the access (adds a
-  file/ptrace/signal allow or `deny` rule). The generated rule is shown in an
+  file/ptrace/signal/capability allow or `deny` rule, e.g.
+  `deny capability sys_ptrace,`). The generated rule is shown in an
   editable field first, so you can adjust it — most usefully to widen the exact
   denied path into a glob (e.g. `/home/*/.cache/**`) before writing. For file
   rules an **Owner only** checkbox toggles the `owner` qualifier (it starts on
@@ -149,7 +152,8 @@ change and file:
   the edit would only duplicate another rule of the profile;
 - for an **explicit-deny** denial, **Reverse this deny rule to allow** — the
   matched `deny` rule is rewritten in place with its `deny` qualifier removed
-  (other qualifiers like `audit` are kept) — or **Edit this deny rule...**,
+  (other qualifiers like `audit` are kept; for a rule that covers other
+  capabilities too, the dialog names them) — or **Edit this deny rule...**,
   which replaces it in place like the edit above.
 
 Writes are crash-safe — the new contents are
