@@ -262,20 +262,47 @@ std::pair<std::size_t, std::size_t> ruleLineRange(const std::string& text,
     return {ds, de};
 }
 
+// `[deny ][owner ]link <name> -> <target>,` for a hard-link denial.
+std::string linkPairRule(const Denial& d, Decision decision) {
+    return std::string(decision == Decision::Deny ? "deny " : "") +
+           (d.owner ? "owner " : "") + "link " + maybeQuote(d.target) + " -> " +
+           maybeQuote(d.linkTarget) + ',';
+}
+
+// `[owner ]<link target> <perms>,`: permissions for the existing file.
+std::string linkTargetRule(const Denial& d, const std::string& perms) {
+    return std::string(d.owner ? "owner " : "") + maybeQuote(d.linkTarget) + ' ' +
+           perms + ',';
+}
+
 } // namespace
+
+std::optional<std::string> buildRule(const DenialGroup& g, Decision decision) {
+    const Denial& d = g.sample;
+    if (!isLinkDenial(d))
+        return buildRule(d, decision);
+    if (decision == Decision::Deny || !g.linkSubset)
+        return linkPairRule(d, decision);
+    if (g.linkSubset->grant.empty())
+        return std::nullopt;
+    return linkTargetRule(d, g.linkSubset->grant);
+}
 
 std::optional<std::string> buildRule(const Denial& d, Decision decision) {
     const std::string prefix = (decision == Decision::Deny) ? "deny " : "";
     const std::string mask = !d.deniedMask.empty() ? d.deniedMask
                                                    : d.requestedMask;
 
-    // A hard link denied by the link subset check: only an explicit link rule
-    // (which skips that check) helps; a file rule with the denied mask would
-    // give the new name those permissions again.
+    // A hard link. Refused by the link subset check, its target needs the
+    // denied permissions (a rule for the new name would only widen the gap,
+    // and a link rule matched already); otherwise the link needs a rule.
     if (isLinkDenial(d)) {
-        const std::string ownerKw = d.owner ? "owner " : "";
-        return prefix + ownerKw + "link " + maybeQuote(d.target) + " -> " +
-               maybeQuote(d.linkTarget) + ',';
+        if (decision == Decision::Deny || !isLinkSubsetDenial(d))
+            return linkPairRule(d, decision);
+        std::string perms = normalizeFilePerms(mask);
+        if (std::erase(perms, 'x') > 0)
+            perms += "ix";
+        return linkTargetRule(d, perms);
     }
 
     switch (kindForDenial(d)) {
@@ -682,9 +709,9 @@ std::string trimSpaces(std::string_view s) {
 
 // Braces may group alternatives inside a token (/usr/{bin,lib}/x, @{HOME});
 // one at the start of a token, or one closing what the line did not open,
-// would open or close a block. A comma inside parentheses ("signal (send,
-// receive)") would end the rule for this parser, so the items there must be
-// separated by spaces, which AppArmor accepts as well. Quoted text is skipped.
+// would open or close a block. The items inside parentheses must be separated
+// by spaces, which AppArmor accepts as well as commas ("signal (send,
+// receive)"), so that a comma always ends the rule. Quoted text is skipped.
 // Returns why the line is refused, or nullopt.
 std::optional<std::string> checkGrouping(std::string_view line) {
     int depth = 0;

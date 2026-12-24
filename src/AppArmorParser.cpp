@@ -7,6 +7,8 @@
 #include <fstream>
 #include <sstream>
 
+#include <sys/stat.h>
+
 namespace apparmor {
 namespace {
 
@@ -131,6 +133,12 @@ Profile parseHeader(const std::string& header, const std::string& sourceFile,
     // flags=(a,b) may appear anywhere after the name; pull it out first.
     for (std::size_t j = i; j < tokens.size();) {
         if (startsWith(tokens[j], "flags=")) {
+            // "flags=(a, b)" was split at the space.
+            while (tokens[j].find('(') != std::string::npos &&
+                   tokens[j].find(')') == std::string::npos && j + 1 < tokens.size()) {
+                tokens[j] += tokens[j + 1];
+                tokens.erase(tokens.begin() + static_cast<std::ptrdiff_t>(j) + 1);
+            }
             std::string inside = tokens[j].substr(6);
             inside.erase(std::remove(inside.begin(), inside.end(), '('),
                          inside.end());
@@ -241,6 +249,25 @@ void addRule(Profile& p, const std::string& text, int line,
     }
 
     p.rules.push_back(std::move(r));
+}
+
+// If the '(' at `open` starts a list - "ptrace (read, readby)", "set=(term,
+// kill)", "flags=(a, b)" - the position of its ')'; npos otherwise. Commas in
+// a list do not end the rule. A '(' inside a word is part of it (a path).
+std::size_t listEnd(const std::string& text, std::size_t open) {
+    if (open == 0 || (!std::isspace(static_cast<unsigned char>(text[open - 1])) &&
+                      text[open - 1] != '='))
+        return std::string::npos;
+    int braces = 0;
+    for (std::size_t i = open + 1; i < text.size(); ++i) {
+        if (text[i] == ')')
+            return i;
+        if (text[i] == '(' || (text[i] == '}' && --braces < 0))
+            break; // not closed before something else starts or the block ends
+        if (text[i] == '{')
+            ++braces;
+    }
+    return std::string::npos;
 }
 
 bool skipName(const std::string& name) {
@@ -464,6 +491,15 @@ std::vector<Profile> parseText(const std::string& text,
             ++line;
             continue;
         }
+        if (c == '(' && !buf.empty() && globDepth == 0)
+            if (const std::size_t end = listEnd(clean, i); end != std::string::npos) {
+                for (; i <= end; ++i) {
+                    buf.push_back(clean[i] == '\n' ? ' ' : clean[i]);
+                    line += clean[i] == '\n';
+                }
+                --i; // the loop moves on from the ')'
+                continue;
+            }
         if (c == '{') {
             // A brace that continues the current token (no preceding space) is
             // a glob/variable; a brace after whitespace opens a profile body.
@@ -545,6 +581,14 @@ std::vector<std::string> listProfileFiles(const std::string& dir) {
     return out;
 }
 
+namespace {
+void setSourceMtime(Profile& p, double mtime) {
+    p.sourceMtime = mtime;
+    for (auto& c : p.children)
+        setSourceMtime(c, mtime);
+}
+} // namespace
+
 ParseResult parseDirectory(const std::string& dir) {
     ParseResult result;
     result.directory = dir;
@@ -558,6 +602,12 @@ ParseResult parseDirectory(const std::string& dir) {
 
     for (const std::string& path : listProfileFiles(dir)) {
         const std::string name = fs::path(path).filename().string();
+        // Before reading, so a change made meanwhile is not missed.
+        struct stat st{};
+        const double mtime =
+            ::stat(path.c_str(), &st) == 0
+                ? static_cast<double>(st.st_mtim.tv_sec) + st.st_mtim.tv_nsec / 1e9
+                : 0.0;
         std::ifstream in(path);
         if (!in) {
             result.errors.push_back(name + ": cannot read (permission?)");
@@ -568,8 +618,10 @@ ParseResult parseDirectory(const std::string& dir) {
         ++result.filesParsed;
 
         auto profiles = parseText(ss.str(), name);
-        for (auto& p : profiles)
+        for (auto& p : profiles) {
+            setSourceMtime(p, mtime);
             result.profiles.push_back(std::move(p));
+        }
     }
 
     std::sort(result.profiles.begin(), result.profiles.end(),

@@ -77,6 +77,8 @@ struct Profile {
     std::vector<Rule>        rules;
     std::vector<Profile>     children;   // nested child profiles / hats
     std::string sourceFile;              // file the profile was read from
+    double      sourceMtime = 0.0;       // when it was last changed (epoch
+                                         // seconds); 0 when not known
     int         startLine = 0;
     // Byte offsets in the source text (valid against the original file thanks to
     // length-preserving comment stripping): where the header token begins, the

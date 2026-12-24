@@ -160,3 +160,49 @@ TEST_CASE("escapePeerLabel escapes AARE metacharacters, quotes only for space") 
     CHECK(escapePeerLabel("/a/b?[c]{d}") == R"(/a/b\?\[c\]\{d\})");
     CHECK(escapePeerLabel("/has space/x") == "\"/has space/x\""); // quoted
 }
+
+TEST_CASE("commas in a parenthesized list do not end the rule") {
+    const std::string text = R"(
+profile demo /usr/bin/demo flags=(attach_disconnected,complain) {
+  ptrace (read, readby) peer=/usr/bin/other,
+  signal (send, receive) set=(term,
+    kill) peer=/usr/bin/other,
+  /srv/(a)/b r,
+  /srv/(c r,
+  profile child /usr/bin/child flags=(attach_disconnected, complain) {
+    unix (send, receive) type=stream peer=(label=@{profile_name}, addr=none),
+    /etc/x r,
+  }
+}
+)";
+    auto profiles = parseText(text);
+    REQUIRE(profiles.size() == 1);
+    const Profile& p = profiles[0];
+    CHECK(p.name == "demo");
+    CHECK(p.attachment == "/usr/bin/demo");
+    CHECK(p.flags == std::vector<std::string>{"attach_disconnected", "complain"});
+    CHECK(p.complain());
+
+    REQUIRE(p.rules.size() == 4);
+    CHECK(p.rules[0].kind == RuleKind::Ptrace);
+    CHECK(p.rules[0].raw == "ptrace (read, readby) peer=/usr/bin/other");
+    CHECK(p.rules[0].target == "(read, readby) peer=/usr/bin/other");
+    CHECK(p.rules[0].line == 3);
+    // The recorded range is the whole rule in the file.
+    CHECK(text.substr(p.rules[0].startOffset,
+                      p.rules[0].endOffset - p.rules[0].startOffset) == p.rules[0].raw);
+    CHECK(p.rules[1].kind == RuleKind::Signal);
+    CHECK(p.rules[1].line == 4);
+    // Parentheses in a path are part of it.
+    CHECK(p.rules[2].target == "/srv/(a)/b");
+    CHECK(p.rules[2].line == 6);
+    CHECK(p.rules[3].target == "/srv/(c");
+
+    REQUIRE(p.children.size() == 1);
+    CHECK(p.children[0].name == "child");
+    CHECK(p.children[0].attachment == "/usr/bin/child");
+    CHECK(p.children[0].complain());
+    REQUIRE(p.children[0].rules.size() == 2);
+    CHECK(p.children[0].rules[0].raw ==
+          "unix (send, receive) type=stream peer=(label=@{profile_name}, addr=none)");
+}

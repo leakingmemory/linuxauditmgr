@@ -563,32 +563,41 @@ TEST_CASE("removeDisableLink clears the disable symlink and is a no-op otherwise
     fs::remove_all(path.parent_path());
 }
 
-TEST_CASE("buildRule suggests an explicit link rule for a hard-link denial") {
+TEST_CASE("buildRule for a hard-link denial") {
     Denial d;
     d.profile = "/opt/bin/claude";
     d.operation = "link";
     d.klass = "file";
     d.target = "/home/u/p/target/debug/deps/p-1.rcgu.o";
     d.linkTarget = "/home/u/p/target/debug/incremental/p-x/z.o";
-    d.deniedMask = "xm";
     d.owner = true;
-    // Not `<name> mix,`: that would give the new name x and m again.
+    // No rule for the link (mask l): an explicit link rule.
+    d.deniedMask = "l";
     CHECK(*buildRule(d, Decision::Allow) ==
           "owner link /home/u/p/target/debug/deps/p-1.rcgu.o -> "
           "/home/u/p/target/debug/incremental/p-x/z.o,");
+    // The owner checkbox works on it.
+    CHECK(setOwnerQualifier(*buildRule(d, Decision::Allow), false).starts_with("link "));
+
+    // Refused by the link subset check: a link rule matched already, and the
+    // target lacks the denied permissions.
+    d.deniedMask = "xm";
+    CHECK(*buildRule(d, Decision::Allow) ==
+          "owner /home/u/p/target/debug/incremental/p-x/z.o mix,");
+    CHECK_FALSE(checkSuggestedRule(*buildRule(d, Decision::Allow)).has_value());
     d.owner = false;
     CHECK(*buildRule(d, Decision::Deny) ==
           "deny link /home/u/p/target/debug/deps/p-1.rcgu.o -> "
           "/home/u/p/target/debug/incremental/p-x/z.o,");
-    // The owner checkbox works on it.
-    CHECK(setOwnerQualifier(*buildRule(d, Decision::Allow), true).starts_with("owner link "));
     // Paths with spaces are quoted.
     d.target = "/home/u/my dir/a";
+    d.deniedMask = "l";
     CHECK(*buildRule(d, Decision::Allow) ==
           "link \"/home/u/my dir/a\" -> /home/u/p/target/debug/incremental/p-x/z.o,");
     // Without a known link target it stays a file rule.
     d.linkTarget.clear();
     d.target = "/home/u/x";
+    d.deniedMask = "xm";
     CHECK(*buildRule(d, Decision::Allow) == "/home/u/x mrix,");
 }
 

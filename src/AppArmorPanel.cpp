@@ -421,8 +421,7 @@ void AppArmorPanel::applyComplainMode(bool complain) {
     }
     if (complain)
         outcome += "\n\nComplain mode logs would-be denials without enforcing "
-                   "them. A process with no_new_privs set (most JVM / sandboxed "
-                   "apps) may need restarting to pick up the change.";
+                   "them. Once loaded, the change applies to running programs too.";
     wxMessageBox(outcome, "AppArmor mode change", wxOK | icon, this);
 
     reload(); // re-parse; refreshes the Mode column (clears the selection)

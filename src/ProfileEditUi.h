@@ -29,9 +29,8 @@ struct EditOutcome {
     bool reloaded = false;     // apparmor_parser -r succeeded
     bool reloadFailed = false; // apparmor_parser -r failed (the file was written)
 };
-// morePermissive: the edit grants access. Such a change is not picked up by
-// an already-running process that has no_new_privs set, so the text then
-// suggests restarting it.
+// morePermissive: the edit grants access; the text then says when a running
+// program must be restarted.
 EditOutcome reapplyAfterEdit(const apparmor::EditResult& r, const wxString& file,
                              bool reapply, bool morePermissive);
 

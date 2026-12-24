@@ -382,9 +382,8 @@ Output (the suggestion's state):
           failed <why>
           <added> of the <suggested> rules were added (the user may uncheck
           some; edited rules count as added; a rule the profile already has
-          is not added again and does not count, so 0 means all were there:
-          if the access is still denied, the process runs an older version
-          of the profile and must be restarted). <reload> is "reloaded" (the
+          is not added again and does not count, so 0 means all were there;
+          see "Still denied" below). <reload> is "reloaded" (the
           profile was reapplied into the kernel), "not-reloaded" (only the
           file was changed; it takes effect when the profile is reloaded) or
           "reload-failed" (the file was changed, but apparmor_parser -r
@@ -396,6 +395,15 @@ Output (the suggestion's state):
           state: pending, accepted, dismissed or failed; "error" says why
           with failed (then "status" is "refused") and with every refusal or
           error (then there may be no "id" or "state").
+
+Still denied with the rule loaded: a reloaded profile applies to running
+programs at once, so do not count on a restart. Two cases to know:
+  - A hard link (operation="link") denied with a mask without "l", such as
+    "xm": a link rule matched, but the link's target lacks these permissions,
+    which the new name has. Suggest them for the target (target= in the
+    record), in the same exec mode; other rules for the new name do not help.
+  - ptrace "readby" or "tracedby": the program that is read or traced may hold
+    an older version of its profile until it is restarted.
 
 Exit status: 0 accepted, 6 pending (without --wait), 2 dismissed, failed or
 refused (a rule did not pass the checks, no file defines the profile, you

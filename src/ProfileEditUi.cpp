@@ -56,10 +56,11 @@ EditOutcome reapplyAfterEdit(const apparmor::EditResult& r, const wxString& file
         out.text += "\n\nReload AppArmor (apparmor_parser -r) to apply it.";
     }
     if (morePermissive) {
-        out.text += "\n\nIf the access is still denied after reloading, the "
-                    "affected program may need restarting: a process that has "
-                    "no_new_privs set (most JVM / sandboxed apps) does not pick "
-                    "up a more-permissive profile change while running.";
+        out.text += "\n\nA reloaded profile applies to running programs at once. "
+                    "Restart the program only if it gave up after the denial, or "
+                    "if it is still denied being read or traced (ptrace readby, "
+                    "tracedby): for that the kernel uses the version of the "
+                    "profile that the process holds, which can be older.";
     }
     return out;
 }
@@ -70,8 +71,9 @@ RuleEditDialog::RuleEditDialog(wxWindow* parent, const wxString& prompt,
     : wxDialog(parent, wxID_ANY, title, wxDefaultPosition, wxSize(720, -1)) {
     auto* sizer = new wxBoxSizer(wxVERTICAL);
     // Literal text: names and paths may contain '&'.
-    sizer->Add(new wxStaticText(this, wxID_ANY, wxControl::EscapeMnemonics(prompt)), 0,
-               wxALL | wxEXPAND, 12);
+    auto* text = new wxStaticText(this, wxID_ANY, wxControl::EscapeMnemonics(prompt));
+    text->Wrap(FromDIP(900));
+    sizer->Add(text, 0, wxALL | wxEXPAND, 12);
 
     m_text = new wxTextCtrl(this, wxID_ANY, rule);
     sizer->Add(m_text, 0, wxLEFT | wxRIGHT | wxEXPAND, 12);

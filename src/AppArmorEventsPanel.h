@@ -46,22 +46,24 @@ private:
     void rebuildFilter();
     bool matches(const apparmor::DenialGroup& g) const;
     wxString detailFor(const apparmor::DenialGroup& g) const;
-    bool selectionEditable() const;
+    // The selected group, or nullptr.
+    const apparmor::DenialGroup* selection() const;
+    bool selectionEditable(apparmor::Decision decision) const;
     bool selectionReversible() const;
     bool selectionRuleEditable() const;
     void popupActionMenu();
     void applyDecision(apparmor::Decision decision);
     void applyReverse();
     // Edit the selection's matched rule (an allow rule the file already has,
-    // or an explicit deny rule) and replace it in place.
+    // the one that covers the target of a refused hard link, or an explicit
+    // deny rule) and replace it in place.
     void applyEditRule();
     // After allowing a ptrace/signal access, offer to add the complementary
     // rule the peer profile needs (AppArmor mediates these on both ends).
     void maybeAddPeerRule(const apparmor::DenialGroup& g,
                           apparmor::Decision decision, const wxString& dir);
-    // morePermissive: the write grants access (allow / deny-reversal). Such a
-    // change is not picked up by an already-running process that has
-    // no_new_privs set, so the success message then suggests restarting it.
+    // morePermissive: the write grants access (allow / deny-reversal); the
+    // success message then says when a running program must be restarted.
     bool finishEdit(const apparmor::EditResult& r, const wxString& file,
                     bool morePermissive);
 

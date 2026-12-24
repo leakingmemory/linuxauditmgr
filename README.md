@@ -64,31 +64,47 @@ it **gives** (allow rules) versus **takes** (explicit `deny` rules):
 
 The **Denials** sub-tab cross-references the two: it pulls the AppArmor
 `DENIED` events out of the audit log loaded in the Audit Log tab, aggregates
-identical denials (by profile / operation / target / denied mask) with a count
-and time span, and classifies each against the loaded profiles:
+identical denials (by profile / operation / target / denied mask, and link
+target) with a count and time span, and classifies each against the loaded
+profiles:
 
 - **explicit deny rule** — an `audit deny` rule in the profile matches (the
   matching rule is shown in the detail pane);
 - **implicit (no allow)** — nothing in the profile allowed the access, so it
   was denied by default. Most logged denials are implicit, because a plain
   `deny` rule is silent (only `audit deny` is logged);
-- **allowed by rule (process runs an older profile)** — the profile *file*
-  already allows the whole access (the allow rule is shown in the detail pane),
-  yet the kernel denied it. The process that was checked runs an older version
-  of the profile: typically one started before the rule was added that has
-  `no_new_privs` set (sandboxed apps such as Chromium/Electron helpers, JVMs),
-  which does not pick up a more-permissive profile while it runs; or the
-  profile was never reloaded (`apparmor_parser -r`). Reload the profile if
-  needed and restart the program; adding the same rule again does not help.
-  The actions still let you add a different rule (e.g. with a wider path) or
-  edit the rule that allows it, for when that rule was a mistake. Denials
-  logged before the rule was added show up here too (compare **Last seen**);
+- **link subset check** — a hard link that a rule allows, but whose new name
+  would get permissions that its target does not have. AppArmor makes this check
+  when one of the matching rules asks for it, which `l` in a file rule and
+  `link subset` do, and permissions of all matching rules add up: with
+  `/deps/* rwlmix,` next to `link /deps/* -> /src/**,` the target in `/src/`
+  must have `m` and `ix` too. The sign is a denied mask without `l` (such as
+  `xm`): it lists what the target lacks. The detail pane shows the rules
+  involved. Neither another link rule nor a restart helps; giving the target the
+  missing permissions does (which **Allow** suggests, in the exec mode of the
+  new name), as does taking `l` out of the file rule;
+- **allowed by rule** — the profile *file* allows the whole access (the rule is
+  shown in the detail pane), yet the kernel denied it. What is known about why
+  is added in parentheses, from the time the file was last changed:
+  - **(file changed since)** — the file was changed after the last of these
+    denials, so the rule may simply be newer than they are;
+  - **(older version in use)** — the file has not been changed since, so the
+    kernel used another version of the profile. Usually the profile was not
+    reloaded (`apparmor_parser -r`). For ptrace `readby` and `tracedby` it can
+    also be the process that is read or traced: the kernel checks it against the
+    version that process holds, which can be older until the process does
+    something itself that AppArmor checks, so it may need a restart. All other
+    checks use the newest loaded version at once, also for running programs.
+
+  Adding the same rule again does not help, but the actions still let you add a
+  different rule (e.g. with a wider path) or edit the rule that allows it, for
+  when that rule was a mistake. `deny` rules in included files are not read;
 - **profile not loaded** — the denied profile is not in the loaded directory.
 
 Load a log in the Audit Log tab, then open the Denials sub-tab (it refreshes on
 display, or use **Refresh**). Path matching understands AppArmor globs
-(`*`, `**`, `?`, `{a,b}`). The filter matches the profile, operation, target,
-process name and kind.
+(`*`, `**`, `?`, `[a-z]`, `{a,b}` and `\` escapes). The filter matches the
+profile, operation, target, process name and kind.
 
 Select a denial and use the **Actions...** menu (or right-click the row) to
 edit the profile's source file, after a confirmation dialog showing the exact
@@ -118,8 +134,12 @@ change and file:
   to add that matching rule there as well (or, if the peer profile isn't loaded,
   tells you exactly which rule to add where). Without both halves the access
   stays denied;
-- for an **allowed by rule (process runs an older profile)** denial, **Allow**
-  and **Deny** work as for an implicit one (the dialog names the rule that
+- for a **link subset check** denial, **Allow** suggests a rule that gives the
+  link's target what it lacks (not offered when that cannot work: a `deny` rule
+  takes it away, or the target has another exec mode), and **Edit the rule that
+  covers the link's target...** opens the rule where it could be added instead;
+- for an **allowed by rule** denial, **Allow** and **Deny** work as for an
+  implicit one (the dialog names the rule that
   already allows the access, so you know a new rule is only needed when you
   want a different one), and **Edit the rule that allows this...** opens that
   rule in the same editable field; on OK it is replaced in place in the
@@ -152,12 +172,11 @@ confusing "I allowed it but it's still denied" symptom:
   `LINUXAUDITMGR_APPARMOR_DIR` — the confirmation prompt says so up front: the
   edit will not affect the running kernel until the file is copied into
   `/etc/apparmor.d` and reloaded.
-- **Restarting the confined program.** After a more-permissive change (an allow,
-  or reversing a deny), the result dialog notes that an **already-running**
-  process which has `no_new_privs` set (most JVM / sandboxed apps — IDEs,
-  browsers, …) will **not** pick up the change while running: AppArmor refuses to
-  apply a more-permissive profile replacement to such a task, so even a correct,
-  loaded rule keeps being denied until the program is **restarted**.
+- **Restarting the confined program.** A reloaded profile applies to running
+  programs at once. After a more-permissive change (an allow, or reversing a
+  deny) the result dialog names the two cases where a restart is still needed:
+  the program gave up after the denial, or it is denied being read or traced by
+  another (ptrace `readby` / `tracedby`, see above).
 
 The **Allows** sub-tab is the mirror image of Denials: it shows the AppArmor
 `ALLOWED` events from the loaded log (logged in complain mode, or by an `audit`

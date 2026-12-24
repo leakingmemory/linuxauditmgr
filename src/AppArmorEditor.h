@@ -21,6 +21,12 @@ namespace apparmor {
 // do not know how to express (the caller should not offer the action then).
 std::optional<std::string> buildRule(const Denial& denial, Decision decision);
 
+// The same for a correlated group, using what the profile file shows. This
+// matters for hard links (DenialGroup::linkSubset): allowing one that the link
+// subset check refuses takes a rule for the link's target, in the exec mode
+// the new name has; nullopt when no added rule can allow it.
+std::optional<std::string> buildRule(const DenialGroup& group, Decision decision);
+
 // Add (owner=true) or remove (owner=false) the `owner` qualifier on a rule,
 // preserving AppArmor's qualifier order ([audit] [deny|allow] owner <body>).
 // Idempotent and safe on rules that already do (not) carry it; lets the UI flip

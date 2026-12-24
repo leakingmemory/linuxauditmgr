@@ -128,7 +128,7 @@ AppArmorEventsPanel::AppArmorEventsPanel(wxWindow* parent, Mode mode,
                          wxLIST_FORMAT_LEFT, 300);
     m_list->AppendColumn("Mask", wxLIST_FORMAT_LEFT, 60);
     m_list->AppendColumn("Count", wxLIST_FORMAT_RIGHT, 70);
-    // Wider for denials: "allowed by rule (process runs an older profile)".
+    // Wider for denials: "link subset check (target lacks mrix)".
     m_list->AppendColumn(allows ? "Kind" : "Kind of denial", wxLIST_FORMAT_LEFT,
                          allows ? 150 : 300);
     m_list->AppendColumn("Last seen", wxLIST_FORMAT_LEFT, 160);
@@ -167,13 +167,14 @@ void AppArmorEventsPanel::refresh() {
     m_selected = -1;
 
     // Count by correlation; the meaningful buckets differ per mode.
-    std::size_t a = 0, b = 0, inFile = 0, unknown = 0;
+    std::size_t a = 0, b = 0, subset = 0, inFile = 0, unknown = 0;
     for (const auto& g : m_groups) {
         switch (g.correlation) {
         case apparmor::Correlation::ExplicitDeny:
         case apparmor::Correlation::AllowedByRule: ++a; break;
         case apparmor::Correlation::Implicit:
         case apparmor::Correlation::ComplainOnly:  ++b; break;
+        case apparmor::Correlation::LinkSubset:    ++subset; break;
         case apparmor::Correlation::AllowedInFile: ++inFile; break;
         case apparmor::Correlation::Unknown:       ++unknown; break;
         }
@@ -193,9 +194,9 @@ void AppArmorEventsPanel::refresh() {
     } else {
         m_summary->SetLabel(wxString::Format(
             "%zu distinct denials  -  %zu explicit deny rule, %zu implicit, "
-            "%zu allowed by rule (process runs an older profile), "
+            "%zu link subset check, %zu allowed by rule in the file, "
             "%zu profile not loaded",
-            m_groups.size(), a, b, inFile, unknown));
+            m_groups.size(), a, b, subset, inFile, unknown));
     }
     m_summary->Wrap(GetClientSize().GetWidth() - 120);
     Layout();
@@ -220,8 +221,7 @@ bool AppArmorEventsPanel::matches(const apparmor::DenialGroup& g) const {
            toLower(d.operation).find(needle) != std::string::npos ||
            toLower(d.target).find(needle) != std::string::npos ||
            toLower(d.comm).find(needle) != std::string::npos ||
-           std::string(apparmor::correlationName(g.correlation)).find(needle) !=
-               std::string::npos;
+           toLower(apparmor::kindText(g)).find(needle) != std::string::npos;
 }
 
 void AppArmorEventsPanel::rebuildFilter() {
@@ -250,24 +250,31 @@ void AppArmorEventsPanel::onItemSelected(wxListEvent& evt) {
     m_detail->SetValue(detailFor(m_groups[m_selected]));
 }
 
-bool AppArmorEventsPanel::selectionEditable() const {
-    // A rule can be written for an event of a loaded profile in a class we can
-    // express: implicit denials (Denials mode) or complain-only allows (Allows
-    // mode, where codifying the rule is what makes it survive enforce mode).
-    // Also for a denial the profile file already allows (AllowedInFile): the
-    // same rule is not added again, but the user may want a different one,
-    // e.g. with a wider path.
+const apparmor::DenialGroup* AppArmorEventsPanel::selection() const {
     if (m_selected < 0 || static_cast<std::size_t>(m_selected) >= m_groups.size())
+        return nullptr;
+    return &m_groups[m_selected];
+}
+
+bool AppArmorEventsPanel::selectionEditable(apparmor::Decision decision) const {
+    // A rule can be written for an event of a loaded profile in a class we can
+    // express: implicit denials and refused hard links (Denials mode) or
+    // complain-only allows (Allows mode, where codifying the rule is what makes
+    // it survive enforce mode). Also for a denial the profile file already
+    // allows (AllowedInFile): the same rule is not added again, but the user
+    // may want a different one, e.g. with a wider path.
+    const apparmor::DenialGroup* g = selection();
+    if (!g)
         return false;
-    const apparmor::DenialGroup& g = m_groups[m_selected];
     const bool haveDir = m_profiles && !m_profiles().directory.empty();
     const bool wanted =
         m_mode == Mode::Allows
-            ? g.correlation == apparmor::Correlation::ComplainOnly
-            : g.correlation == apparmor::Correlation::Implicit ||
-                  g.correlation == apparmor::Correlation::AllowedInFile;
-    return wanted && !g.profileFile.empty() && haveDir &&
-           apparmor::buildRule(g.sample, apparmor::Decision::Allow).has_value();
+            ? g->correlation == apparmor::Correlation::ComplainOnly
+            : g->correlation == apparmor::Correlation::Implicit ||
+                  g->correlation == apparmor::Correlation::LinkSubset ||
+                  g->correlation == apparmor::Correlation::AllowedInFile;
+    return wanted && !g->profileFile.empty() && haveDir &&
+           apparmor::buildRule(*g, decision).has_value();
 }
 
 bool AppArmorEventsPanel::selectionReversible() const {
@@ -284,7 +291,8 @@ bool AppArmorEventsPanel::selectionReversible() const {
 
 bool AppArmorEventsPanel::selectionRuleEditable() const {
     // The matched rule can be edited in place (Denials mode): the allow rule
-    // of a denial the profile file already allows, or an explicit deny rule.
+    // of a denial the profile file already allows, the one that covers a
+    // refused hard link's target, or an explicit deny rule.
     if (m_mode != Mode::Denials)
         return false;
     if (m_selected < 0 || static_cast<std::size_t>(m_selected) >= m_groups.size())
@@ -292,25 +300,32 @@ bool AppArmorEventsPanel::selectionRuleEditable() const {
     const apparmor::DenialGroup& g = m_groups[m_selected];
     const bool haveDir = m_profiles && !m_profiles().directory.empty();
     return (g.correlation == apparmor::Correlation::AllowedInFile ||
+            g.correlation == apparmor::Correlation::LinkSubset ||
             g.correlation == apparmor::Correlation::ExplicitDeny) &&
            !g.matchedRule.empty() && !g.profileFile.empty() && haveDir;
 }
 
 void AppArmorEventsPanel::popupActionMenu() {
     wxMenu menu;
-    if (selectionEditable()) {
-        menu.Append(ID_DenAllow, "Allow this access in the profile");
+    const apparmor::DenialGroup* g = selection();
+    if (selectionEditable(apparmor::Decision::Allow))
+        menu.Append(ID_DenAllow, g->linkSubset
+                                     ? "Allow this link: give its target the "
+                                       "missing permissions"
+                                     : "Allow this access in the profile");
+    if (selectionEditable(apparmor::Decision::Deny))
         menu.Append(ID_DenDeny, "Deny this access in the profile");
-    }
     if (selectionReversible())
         menu.Append(ID_DenReverse, "Reverse this deny rule to allow");
     if (selectionRuleEditable()) {
         if (menu.GetMenuItemCount() > 0)
             menu.AppendSeparator();
-        menu.Append(ID_DenEditRule, m_groups[m_selected].correlation ==
-                                            apparmor::Correlation::ExplicitDeny
-                                        ? "Edit this deny rule..."
-                                        : "Edit the rule that allows this...");
+        menu.Append(ID_DenEditRule,
+                    g->correlation == apparmor::Correlation::ExplicitDeny
+                        ? "Edit this deny rule..."
+                    : g->correlation == apparmor::Correlation::LinkSubset
+                        ? "Edit the rule that covers the link's target..."
+                        : "Edit the rule that allows this...");
     }
     if (menu.GetMenuItemCount() == 0) {
         wxMenuItem* hint = menu.Append(
@@ -418,8 +433,12 @@ void AppArmorEventsPanel::applyEditRule() {
     const bool deny = g.correlation == apparmor::Correlation::ExplicitDeny;
 
     wxString prompt = nonLiveDirWarning(m_profiles().directory);
+    const bool subset = g.correlation == apparmor::Correlation::LinkSubset;
     prompt += deny ? "Edit the deny rule that matches this denial; it is "
                      "replaced in place in the profile file:\n\n"
+              : subset
+                   ? "Edit the rule that covers the target of this hard link; it "
+                     "is replaced in place in the profile file:\n\n"
                    : "Edit the rule that allows this access (e.g. widen a path "
                      "with * or ** globs); it is replaced in place in the "
                      "profile file:\n\n";
@@ -427,9 +446,7 @@ void AppArmorEventsPanel::applyEditRule() {
     prompt += "Profile: " + wxString::FromUTF8(g.sample.profile) + "\n";
     prompt += "File:    " + file;
     if (!deny)
-        prompt += "\n\nThe rule already allows the denied access: the process "
-                  "most likely runs an older version of the profile, so "
-                  "restart the program once the profile is reloaded.";
+        prompt += "\n\n" + wxString::FromUTF8(apparmor::explainShort(g));
 
     // Ask again until the edit is one valid rule, so the text is not lost to
     // a typo. An empty rule cancels.
@@ -471,7 +488,7 @@ void AppArmorEventsPanel::applyDecision(apparmor::Decision decision) {
     // m_groups, so we must not hold a reference into it across them.
     const apparmor::DenialGroup g = m_groups[m_selected];
 
-    auto rule = apparmor::buildRule(g.sample, decision);
+    auto rule = apparmor::buildRule(g, decision);
     if (!rule) {
         wxMessageBox("Cannot generate a rule for this denial class.",
                      "AppArmor edit", wxOK | wxICON_INFORMATION, this);
@@ -489,12 +506,13 @@ void AppArmorEventsPanel::applyDecision(apparmor::Decision decision) {
     // owner-only versus any-user via the checkbox.
     wxString prompt = nonLiveDirWarning(m_profiles().directory);
     if (g.correlation == apparmor::Correlation::AllowedInFile)
-        prompt += "Note: the profile already allows this access, by the rule\n"
-                  "    " + wxString::FromUTF8(g.matchedRule) + ",\n"
-                  "The denial most likely comes from a process that runs an "
-                  "older version of the profile (restart the program). Adding "
-                  "a rule is only needed if you want a different one, e.g. "
-                  "with a wider path; the same rule is not added again.\n\n";
+        prompt += "Note: the profile file already allows this access, by the rule\n"
+                  "    " + wxString::FromUTF8(g.matchedRule) + ",\n" +
+                  wxString::FromUTF8(apparmor::explainShort(g)) +
+                  "\nAdding a rule is only needed if you want a different one, "
+                  "e.g. with a wider path; the same rule is not added again.\n\n";
+    else if (g.linkSubset && decision == apparmor::Decision::Allow)
+        prompt += wxString::FromUTF8(apparmor::explainShort(g)) + "\n\n";
     prompt += verb + " this access by adding a rule to the profile.\n"
                      "Edit it if you want (e.g. widen a path with "
                      "* or ** globs):\n\n";
@@ -581,7 +599,7 @@ wxString AppArmorEventsPanel::OnGetItemText(long item, long column) const {
     case kColDenied:  return wxString::FromUTF8(
         m_mode == Mode::Allows ? d.requestedMask : d.deniedMask);
     case kColCount:   return wxString::Format("%zu", g.count);
-    case kColKind:    return apparmor::correlationName(g.correlation);
+    case kColKind:    return wxString::FromUTF8(apparmor::kindText(g));
     case kColLast:    return formatTime(g.lastSeen);
     default:          return {};
     }
@@ -626,14 +644,13 @@ wxString AppArmorEventsPanel::detailFor(const apparmor::DenialGroup& g) const {
              "without allowing, add a `deny` rule.");
         if (!allows && apparmor::isLinkDenial(d)) {
             line("");
-            line("This is a hard link. AppArmor refuses a link when the new name "
-                 "would get permissions its target does not have (the link "
-                 "subset check); the denied mask (" +
-                 wxString::FromUTF8(d.deniedMask) +
-                 ") lists those. A file rule for the new name with these "
-                 "permissions cannot fix that. Allow suggests an explicit `link "
-                 "<name> -> <target>,` rule instead (widen it with globs); or "
-                 "give the target the same permissions.");
+            line("This is a hard link: it needs a rule for the name and its "
+                 "target together, `link <name> -> <target>,`. Allow suggests "
+                 "one (widen it with globs).");
+            if (apparmor::isLinkSubsetDenial(d))
+                line("The profile the kernel used did allow the link, but not "
+                     "with these permissions for the new name; the file has no "
+                     "rule for it now.");
         }
         if (d.klass == "ptrace" || d.klass == "signal") {
             line("");
@@ -643,32 +660,21 @@ wxString AppArmorEventsPanel::detailFor(const apparmor::DenialGroup& g) const {
                  ") needs the matching rule too. Allow offers to add it there.");
         }
         break;
+    case apparmor::Correlation::LinkSubset:
+        out += wxString::FromUTF8(apparmor::explain(g));
+        break;
     case apparmor::Correlation::AllowedInFile: {
         const std::string dir = m_profiles ? m_profiles().directory : std::string();
         const wxString file =
             dir.empty() || g.profileFile.empty()
                 ? wxString("<profile file>")
                 : wxString::FromUTF8(dir) + "/" + wxString::FromUTF8(g.profileFile);
-        line("The profile file already allows this access, by this rule:");
-        line("    " + wxString::FromUTF8(g.matchedRule));
+        out += wxString::FromUTF8(apparmor::explain(g));
         line("");
-        line("The kernel denied it anyway because the process it checked runs an");
-        line("older version of the profile:");
-        line("  - typically a process started before the rule was added that has");
-        line("    no_new_privs set (sandboxed apps such as Chromium/Electron helpers,");
-        line("    JVMs): the kernel does not apply a more-permissive replacement of");
-        line("    its profile to such a process while it runs;");
-        line("  - or the profile was not reloaded into the kernel after the rule was");
-        line("    added.");
-        line("");
-        line("What to do: reload the profile if that was not done,");
+        line("To reload the profile:");
         line("    apparmor_parser -r " + file);
-        line("then restart the program (see Process above). Adding the same rule");
-        line("again does not help - it is already there - but the Actions menu can");
-        line("add a different (e.g. wider) rule, or edit the rule that allows this.");
-        line("");
-        line("Denials logged before the rule was added are listed here too:");
-        line("compare Last seen with when the rule was added.");
+        line("The Actions menu can add a different (e.g. wider) rule, or edit the rule");
+        line("that allows this. The same rule is not added again.");
         if (!dir.empty() && !apparmor::isLivePolicyDir(dir)) {
             line("");
             line("Note: " + wxString::FromUTF8(dir) + " is not the live policy");
@@ -680,13 +686,11 @@ wxString AppArmorEventsPanel::detailFor(const apparmor::DenialGroup& g) const {
             line("Note: " + wxString::FromUTF8(d.klass) +
                  " is mediated on BOTH ends - the peer profile (" +
                  wxString::FromUTF8(d.target) + ")");
+            line("needs the matching rule too. If it lacks it, that is a denial of its");
+            line("own, listed under that profile; it does not cause this one.");
             if (const auto peerRule =
-                    apparmor::buildPeerRule(d, apparmor::Decision::Allow)) {
-                line("needs the matching rule too:");
+                    apparmor::buildPeerRule(d, apparmor::Decision::Allow))
                 line("    " + wxString::FromUTF8(*peerRule));
-            } else {
-                line("needs the matching rule too.");
-            }
         }
         break;
     }
@@ -703,6 +707,10 @@ wxString AppArmorEventsPanel::detailFor(const apparmor::DenialGroup& g) const {
         line("Allowed only because the profile is in complain mode - no rule "
              "permits this, so it WOULD BE DENIED once the profile enforces.");
         line("");
+        if (g.linkSubset) {
+            out += wxString::FromUTF8(apparmor::explain(g));
+            line("");
+        }
         line("Use the Actions menu to add an allow rule now, so the access "
              "keeps working after you switch the profile back to enforce.");
         break;

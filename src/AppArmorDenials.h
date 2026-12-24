@@ -28,13 +28,23 @@ struct Denial {
     // operation "link": the existing file the new name (`target`) would link
     // to (the record's target= field); empty otherwise.
     std::string linkTarget;
+    std::string info; // the kernel's info= remark, usually empty
 };
 
-// A hard-link denial with a known link target. AppArmor denies a link when
-// the new name would get permissions its target lacks (the link "subset"
-// check); the denied mask lists those permissions. A file rule cannot fix
-// that; an explicit `link <name> -> <target>,` rule can.
+// A hard-link denial with a known link target.
 bool isLinkDenial(const Denial& d);
+
+// A hard link the kernel refused in its link subset check. It decides on a
+// link in two steps (profile_path_link in security/apparmor/file.c):
+//  1. A rule must allow this name for this target: `link <name> -> <target>,`
+//     or `l` in a file rule for the name. If none does, the denied mask is `l`.
+//  2. If one of the matching rules asks for it - `l` in a file rule does, and
+//     `link subset` - the target must have every permission the new name has,
+//     in the same exec mode. If not, the denied mask lists what the target
+//     lacks, never `l`.
+// So a mask without `l` means that the link rule did match, and that neither
+// another link rule nor permissions for the new name can help.
+bool isLinkSubsetDenial(const Denial& d);
 
 // Extract an AppArmor denial from a parsed audit event, or nullopt if the event
 // is not an AppArmor DENIED record.
@@ -50,16 +60,32 @@ enum class Correlation {
     Unknown,       // the profile was not found among the loaded profiles
     ExplicitDeny,  // an explicit `deny` rule in the profile matches
     Implicit,      // no rule allowed it (a silent/default denial)
-    // Denied although allow rules in the profile file cover it: the process
-    // that was checked runs an older version of the profile (a task with
-    // no_new_privs keeps it while it runs), or the file was not reloaded.
-    // Adding the rule again does not help.
+    // A hard link that the link subset check refuses: see LinkSubset.
+    LinkSubset,
+    // Denied although the profile file allows the whole access: the kernel
+    // used another version of the profile. See fileTiming for what is known
+    // about it. Adding the rule again does not help.
     AllowedInFile,
     AllowedByRule, // an explicit allow rule in the profile matches
     ComplainOnly,  // allowed only because the profile is in complain mode
 };
 
 const char* correlationName(Correlation c);
+
+// Why the link subset check refuses a hard link, going by the profile file.
+// Rules are given as Rule::raw. The file may not show all of it: rules in
+// included files are not read.
+struct LinkSubset {
+    std::string missing;      // what the target lacks, as rule permissions: "mix"
+    bool execDiffers = false; // both have `x`, but in different exec modes
+    // Permissions that make the check pass when a rule gives them to the
+    // target ("mrix", "Px -> name"): the missing ones, in the exec mode the new
+    // name has. Empty when adding a rule cannot do it.
+    std::string grant;
+    std::vector<std::string> nameRules; // give the new name what is missing
+    std::vector<std::string> testRules; // ask for the check
+    std::vector<std::string> targetDenyRules; // deny it on the target
+};
 
 // Identical denials collapsed together, with a count and time span.
 struct DenialGroup {
@@ -68,18 +94,41 @@ struct DenialGroup {
     double      firstSeen = 0.0;
     double      lastSeen = 0.0;
     Correlation correlation = Correlation::Unknown;
-    std::string matchedRule;  // raw text of the matching rule, if any
+    // Raw text of the matching rule, if any. For LinkSubset, the rule that
+    // covers the link's target most closely (where permissions could be added).
+    std::string matchedRule;
     std::string profileFile;  // source file of the matched profile (for editing)
+    double      fileChanged = 0.0; // when that file was last changed; 0: unknown
+    std::optional<LinkSubset> linkSubset; // set for LinkSubset, and for such a
+                                          // link in complain mode
 };
 
-// Collapse identical denials (same profile/operation/target/denied mask).
+// Whether the profile file was changed after the last denial of a group, so
+// that a rule in it may be newer than the denials.
+enum class FileTiming { Unknown, ChangedSince, UnchangedSince };
+FileTiming fileTiming(const DenialGroup& g);
+
+// The group's kind for a list: correlationName plus what is known about it,
+// e.g. "link subset check (target lacks mix)".
+std::string kindText(const DenialGroup& g);
+
+// What happened and what to do about it, in lines of text, for a group that
+// is LinkSubset, AllowedInFile or has linkSubset set; empty for others.
+std::string explain(const DenialGroup& g);
+
+// The same in a sentence or two on one line, for a dialog.
+std::string explainShort(const DenialGroup& g);
+
+// Collapse identical denials (same profile/operation/target/denied mask, and
+// link target).
 // Result is sorted by descending count.
 std::vector<DenialGroup> aggregateDenials(const std::vector<Denial>& denials);
 
 // Set each group's correlation/matchedRule against the loaded profiles (for
 // denial groups): a matching deny rule makes it ExplicitDeny; otherwise, when
 // allow rules in the profile cover the whole denied access, AllowedInFile
-// (matchedRule is the first of them); otherwise Implicit.
+// (matchedRule is the first of them); a hard link that has a rule but does not
+// pass the link subset check, LinkSubset; otherwise Implicit.
 void correlate(std::vector<DenialGroup>& groups,
                const std::vector<Profile>& profiles);
 
@@ -113,8 +162,9 @@ const Profile* findProfileByName(const std::vector<Profile>& profiles,
                                  const std::string& name);
 
 // AppArmor-style glob match. Supports '?', '*' (does not cross '/'), '**'
-// (crosses '/') and '{a,b,c}' alternation. Used to match denied paths against
-// file rule patterns.
+// (crosses '/'), '[a-z]' and '[^a-z]' classes, '{a,b,c}' alternation and
+// backslash escapes. Used to match denied paths against file rule patterns,
+// and peers against peer= patterns.
 bool globMatch(const std::string& pattern, const std::string& text);
 
 } // namespace apparmor
