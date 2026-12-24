@@ -337,6 +337,13 @@ exits**. A grant is for that user *and* that AppArmor label only. The dialog
 has no time limit, since an agent may ask while you are away; after a denial
 the same caller is told "denied" for 30 seconds before it can ask again.
 
+These dialogs, and the ones for rule suggestions below, come one at a time, in
+the order they were asked for, and never while another window waits for an
+answer (a message box, a rule editor, a file dialog): the next one opens when
+that is closed. One that is open already is hidden meanwhile. The desktop
+notification always comes at once. Requests still waiting when linuxauditmgr is
+closed are dropped, not answered.
+
 `profiles` lists the AppArmor profiles with DENIED or ALLOWED messages in the
 log loaded in the window, with message counts. `logs <profile>` prints the raw
 audit records of one profile's messages (every record of each event, as in

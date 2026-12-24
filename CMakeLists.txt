@@ -42,6 +42,7 @@ add_library(auditcore STATIC
     src/ControlClient.cpp
     src/ControlPermissions.cpp
     src/ControlSuggestions.cpp
+    src/ControlDialogQueue.cpp
     src/ProfileIndex.cpp
 )
 target_include_directories(auditcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -141,6 +142,7 @@ if(BUILD_TESTING)
         tests/test_apparmor_validator.cpp
         tests/test_apparmor_normalizer.cpp
         tests/test_control.cpp
+        tests/test_control_dialog_queue.cpp
     )
     target_link_libraries(auditmgr_tests PRIVATE auditcore Catch2::Catch2WithMain)
     target_compile_options(auditmgr_tests PRIVATE ${warning_flags})
